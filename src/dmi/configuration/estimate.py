@@ -79,6 +79,11 @@ class Workload:
     request's rows into dim 0 with no batch dimension (packed); Hugging Face
     ``generate()`` keeps a leading batch dimension (batched). The distinction
     changes both the shapes and which hooks are meaningful.
+
+    ``packed=True`` names the vLLM convention. SGLang currently uses the same
+    layout, so it is covered by that value too; this is an assumption, not a
+    separate convention. A backend that packs differently needs a new field,
+    not another boolean value.
     """
 
     batch_size: int = 8
