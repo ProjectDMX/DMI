@@ -11,6 +11,8 @@ decides whether ``prepare_step`` falls off its fast path.
 """
 from __future__ import annotations
 
+import inspect
+
 import pytest
 
 from dmi.configuration import (
@@ -377,6 +379,15 @@ def test_attention_weights_are_counted_in_the_batched_convention():
     # [batch, heads, q_len, kv_dim] per layer.
     expected = 1 * HEADS * 128 * 128 * FP16 * NUM_LAYERS
     assert estimate.peak_step_bytes == expected
+
+
+def test_packed_flag_documents_its_backend_scope():
+    doc = inspect.getdoc(Workload) or ""
+    assert "vLLM" in doc
+    assert "SGLang" in doc
+    assert "assumption" in doc
+    assert Workload.__dataclass_fields__["packed"].type in (bool, "bool")
+    assert Workload().packed is True
 
 
 def test_convention_is_recorded_as_an_assumption():
