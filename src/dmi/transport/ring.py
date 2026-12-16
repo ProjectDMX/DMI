@@ -622,7 +622,11 @@ class RingTransport:
 
         if hasattr(self, "_record_schema"):
             raise RuntimeError("record schema is already configured")
+        from .native import _load_extension
+
+        compiled = _load_extension()._compile_record_schema(schema)
         self._record_schema = schema
+        self._compiled_record_schema = compiled
 
     def reserve_record(self, reservation_items: Any) -> int:
         """Reserve ordered encoded-record producer entries."""
@@ -645,7 +649,7 @@ class RingTransport:
         """Publish descriptors in the exact order of their producer tasks."""
 
         self._ring_engine.push_record_descriptors(
-            tuple(descriptors), self._record_schema
+            tuple(descriptors), self._compiled_record_schema
         )
 
     def submit_record_cpu_direct(self, output: Any, entry: Any) -> None:

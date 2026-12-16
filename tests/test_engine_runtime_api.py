@@ -165,6 +165,7 @@ def test_replacing_disabled_ring_restores_native_null_mode(monkeypatch):
     fake_transport_module.deactivate = lambda: deactivated.append(True)
 
     fake_native_module = ModuleType("dmi.transport.native")
+    fake_native_module.PAYLOAD_ALIGN = 16
     fake_native_module.RingEngine = lambda _config, _host: new_ring
     fake_native_module.DMXHostEngine = type("DMXHostEngine", (), {})
 
@@ -205,6 +206,7 @@ def test_replacing_record_ring_preserves_it_when_stop_fails(monkeypatch):
     fake_transport_module = ModuleType("dmi.transport.ring")
     fake_transport_module.deactivate = lambda: events.append("deactivate")
     fake_native_module = ModuleType("dmi.transport.native")
+    fake_native_module.PAYLOAD_ALIGN = 16
     fake_native_module.DMXHostEngine = type("DMXHostEngine", (), {})
     fake_native_module.RingEngine = lambda *_args: pytest.fail(
         "replacement ring must not be created while the old worker may be alive"
@@ -294,6 +296,7 @@ def test_create_record_runtime_is_additive_and_uses_active_transport(monkeypatch
     fake_transport_module.activate = activated.append
     fake_transport_module.deactivate = lambda: deactivated.append(True)
     fake_native_module = ModuleType("dmi.transport.native")
+    fake_native_module.PAYLOAD_ALIGN = 16
     fake_native_module.RingEngine = _Factory
     fake_native_module._load_extension = lambda: SimpleNamespace(
         _validate_record_host_schema=lambda host, schema: (
@@ -349,6 +352,7 @@ def test_record_schema_mismatch_fails_before_replacing_active_ring(monkeypatch):
         raise ValueError("record runtime schema does not match")
 
     fake_native_module = ModuleType("dmi.transport.native")
+    fake_native_module.PAYLOAD_ALIGN = 16
     fake_native_module._load_extension = lambda: SimpleNamespace(
         _validate_record_host_schema=reject_schema
     )
@@ -465,6 +469,7 @@ def test_explicit_record_sink_lease_is_owned_by_native_ring(monkeypatch):
     fake_transport_module.activate = activated.append
     fake_transport_module.deactivate = lambda: deactivated.append(True)
     fake_native_module = ModuleType("dmi.transport.native")
+    fake_native_module.PAYLOAD_ALIGN = 16
     fake_native_module.RecordSink = _RecordSink
     fake_native_module.RingEngine = _Factory
 
@@ -554,6 +559,7 @@ def test_record_runtime_rollback_stops_the_new_ring_before_dropping_it(monkeypat
     fake_transport_module.activate = activated.append
     fake_transport_module.deactivate = lambda: deactivated.append(True)
     fake_native_module = ModuleType("dmi.transport.native")
+    fake_native_module.PAYLOAD_ALIGN = 16
     fake_native_module.RecordSink = _RecordSink
     fake_native_module.RingEngine = _Factory
 
@@ -588,6 +594,7 @@ def test_explicit_sink_preflight_failure_preserves_the_active_ring(monkeypatch):
 
     sink = _RecordSink()
     fake_native_module = ModuleType("dmi.transport.native")
+    fake_native_module.PAYLOAD_ALIGN = 16
     fake_native_module.RecordSink = _RecordSink
     fake_native_module.RingEngine = SimpleNamespace(
         create_record=lambda *_args: pytest.fail(
@@ -729,6 +736,7 @@ def test_native_backend_refuses_an_explicit_sink(monkeypatch):
     engine._storage_backend = "in-memory"
 
     fake_native_module = ModuleType("dmi.transport.native")
+    fake_native_module.PAYLOAD_ALIGN = 16
 
     class _RecordSink:
         pass
@@ -794,6 +802,7 @@ def test_capture_backend_defaults_to_the_native_pack_sink(monkeypatch, tmp_path)
             return _Lease()
 
     fake_native_module = ModuleType("dmi.transport.native")
+    fake_native_module.PAYLOAD_ALIGN = 16
     fake_native_module.RecordSink = _RecordSink
     fake_native_module._load_named_extension = lambda name: SimpleNamespace(
         NativePackSink=_NativePackSink
@@ -863,6 +872,7 @@ def _sink_loader_with(monkeypatch, *, main_backend, stand_ins):
     from dmi.storage.capture import native_sink
 
     fake = ModuleType("dmi.transport.native")
+    fake.PAYLOAD_ALIGN = 16
 
     def _load_extension():
         if not main_backend:
@@ -906,6 +916,7 @@ def test_the_sink_loader_tolerates_a_transport_module_without_the_loader(
     from dmi.storage.capture import native_sink
 
     fake = ModuleType("dmi.transport.native")
+    fake.PAYLOAD_ALIGN = 16
     fake._load_named_extension = lambda name: SimpleNamespace(
         RING_TYPES_ARE_STANDINS=True
     )
@@ -949,6 +960,7 @@ def _record_ring_fakes(monkeypatch, *, create_record, activate, deactivated):
     fake_transport_module.activate = activate
     fake_transport_module.deactivate = lambda: deactivated.append(True)
     fake_native_module = ModuleType("dmi.transport.native")
+    fake_native_module.PAYLOAD_ALIGN = 16
     fake_native_module.RecordSink = object
     fake_native_module.RingEngine = SimpleNamespace(create_record=create_record)
     fake_native_module._load_extension = lambda: SimpleNamespace(

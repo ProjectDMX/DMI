@@ -552,6 +552,7 @@ def _capture_engine(monkeypatch, tmp_path, *, fail_ring=False,
             events.append(("sink", "flush", timeout_s))
 
     native = ModuleType("dmi.transport.native")
+    native.PAYLOAD_ALIGN = 16
     native.RecordSink = _RecordSink
     native._load_named_extension = _load_named_extension
     class _RingEngine(_NewRing):

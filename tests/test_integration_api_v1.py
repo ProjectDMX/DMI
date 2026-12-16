@@ -59,6 +59,7 @@ _NON_HOOK_EXPORTS = {
     "HookRuntime",
     "TransportSpec",
     "TransportType",
+    "OutputSizingMode",
     "OutputStorage",
     "RecordType",
     "ProducerPlanEntry",

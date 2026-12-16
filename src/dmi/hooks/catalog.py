@@ -8,6 +8,10 @@ Native-enabled tests validate this table against the compiled definition.
 
 from __future__ import annotations
 
+# Mirrors ring::PAYLOAD_ALIGN. Every reservation is rounded up to this; the
+# engine checks it against the native extension before it builds a ring.
+PAYLOAD_ALIGN = 16
+
 # Hook groups.
 GROUP_ATTN, GROUP_MLP, GROUP_OTHER = 0, 1, 2
 

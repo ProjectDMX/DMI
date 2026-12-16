@@ -459,7 +459,10 @@ also checked for its ordered physical columns and types, primary key,
 floating-scalar, or integer-scalar materialization. `RecordType` describes the
 integration-owned row granularity. A `TransportSpec` declares one physical
 output, and `HookOutput` carries its source tensor and any device-side producer
-metadata.
+metadata. `OutputSizingMode` says when an output's physical size is known:
+`KNOWN_BEFORE_EXECUTION` (the default) or `RUNTIME_SIZED`, set through
+`TransportSpec.sizing_mode`. A CUDA-graph producer plan refuses a
+`RUNTIME_SIZED` output; such an output runs eagerly.
 
 `HookSpecV1` declares one generic hook and its ordered outputs. `HookRuntime`
 decides eligibility and associates metadata before each producer launch.
