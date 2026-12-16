@@ -142,7 +142,7 @@ HOST_CXXFLAGS := -std=c++20 -O3 -fPIC -Wall -Wextra -Wno-unused-parameter -Wno-u
 LDFLAGS := $(TORCH_LIB_FLAGS) $(CUDA_LIB_FLAGS) $(TORCH_RPATH_FLAGS) $(CUDA_RPATH_FLAGS) \
            -lc10 -lc10_cuda -ltorch_cpu -ltorch_cuda -ltorch -ltorch_python -lcudart -lcuda -lpthread
 HOST_LDFLAGS := $(TORCH_LIB_FLAGS) $(TORCH_RPATH_FLAGS) \
-                -lc10 -ltorch_cpu -ltorch -ltorch_python -lpthread
+                -lc10 -ltorch_cpu -ltorch -ltorch_python -lcrypto -lpthread
 ifeq ($(shell uname -s),Darwin)
 HOST_LDFLAGS += -Wl,-undefined,dynamic_lookup
 endif
