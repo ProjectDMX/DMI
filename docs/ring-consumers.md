@@ -107,7 +107,16 @@ returns False on timeout (0 waits forever). A finite `timeout_ms` bounds the
 whole barrier: one deadline, taken at entry, covers the producer stream's
 completion, the flush (which can wait behind staging saturated by a slow
 consumer) and the delivery wait. `flush_and_wait()` only waits for the
-ring-to-P2P handoff.
+ring-to-P2P handoff. After the drain has stopped, both raise "drain
+stopped" (a finite `drain_to_sink_and_wait` first returns False if the
+producer stream is not done by its deadline); if the drain had failed,
+`drain_to_sink_and_wait` raises that failure and `flush_and_wait()` returns.
+
+Stopping a ring (`RingEngine.stop()`, which `MonitoringEngine.close()` calls,
+or destroying the native `RingEngine` once its last reference is gone) hands
+everything already published to the consumer, waiting as long as the
+consumer calls take; a drain failure, before or during the stop, ends
+delivery. `request_flush()` returns False once `stop()` has begun.
 
 Pending step metadata belongs to the ring: when an engine is torn down with
 steps whose payloads never arrived (a forward that failed after publishing its
@@ -125,4 +134,7 @@ drain first saw the task published, so `now - capture_ts_us` measures the
 export latency including the drain's flush policy
 (`drain_flush_entry_threshold`, `drain_flush_timeout_us`, ...).
 `RingEngine.request_flush()` asks the drain to flush every task reserved so
-far as soon as it is published, without waiting on the producer stream.
+far as soon as it is published, without waiting on the producer stream. It is
+refused on a record ring created with recurring D2H windows; use
+`MonitoringEngine.flush_and_wait()` to flush and wait, or
+`RecordRuntime.set_d2h_window_suspended(True)` to drain without windows.

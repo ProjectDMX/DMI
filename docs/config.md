@@ -89,6 +89,7 @@ pattern. A legacy ring refuses an enabled configuration.
 | Parameter | Type | Default | Description |
 |-----------|------|---------|-------------|
 | `enabled` | `bool` | false | Enable recurring-window scheduling. |
+| `fallback_entry_threshold` | `uint64_t` | 1 | While windows are not scheduling (no pattern active yet, suspended, or terminal fallback), a batched flush starts at this many ready entries in place of `drain_flush_entry_threshold`; the other `drain_flush` rules still apply. 0 keeps `drain_flush_entry_threshold`. |
 | `progress` | native enum | packed version/counter | Fixed progress backend for this version; leave unchanged. |
 | `grant_policy` | native enum | binary adaptive | Fixed byte-grant policy for this version; leave unchanged. |
 | `minimum_record_probe_retry_interval_occurrences` | `uint64_t` | 0 | Window occurrences between minimum-record probes; must be positive when enabled. |
@@ -102,6 +103,11 @@ within a positive period, then calls `RecordRuntime.advance_boundary()` at each
 ordered framework boundary. Both operations must use the same framework CUDA
 stream, and the pattern must be defined before the first marker or CUDA Graph
 capture.
+
+Windows cannot be combined with `drain_policy="step_gated"`: ring creation
+refuses the pair. `RingEngine.request_flush()` is refused on a ring with
+windows; use `MonitoringEngine.flush_and_wait()` to flush and wait, or
+`RecordRuntime.set_d2h_window_suspended(True)` to drain without windows.
 
 ```python
 from dmi.api import v1 as dmi

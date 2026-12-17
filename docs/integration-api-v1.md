@@ -592,9 +592,28 @@ The drain learns a transferable byte grant independently for each recurring
 window. While the feature is active, ordinary batch thresholds and timeout
 flushes do not initiate D2H. Full ring capacity can still force a flush; after
 `capacity_flush_fallback_threshold` such completed flushes, the engine
-permanently returns to existing batched draining. A too-small learned window
+permanently returns to batched draining, in which `fallback_entry_threshold`
+ready entries (default one; `0` keeps `drain_flush_entry_threshold`) replace
+the entry-count trigger and the other `drain_flush` rules still apply. A
+too-small learned window
 periodically probes one complete record. Repeated failures wait increasingly
 long multiples of `minimum_record_probe_retry_interval_occurrences`.
+
+`RecordRuntime.set_d2h_window_suspended(suspended, *, timeout_s=600.0)`
+switches the windows off and on without losing what the drain learned, for
+example around a phase whose execution differs from the recurring pattern.
+`True` does not flush: the drain continues with batched draining (the same
+`fallback_entry_threshold`) and keeps the learned grants. `False` waits for
+the work already enqueued on the current CUDA stream, flushes everything
+published and resumes the windows; every record reserved before the call
+must be published by the time that flush ends, and none may be reserved
+while it runs. Both wait for the drain to take the switch, and
+both are refused on a runtime without windows. A switch that changes
+something is refused inside CUDA graph capture; one that asks for the state
+already in effect returns without doing anything. After terminal fallback a
+resume still flushes but does not reactivate the windows.
+`drain_policy="step_gated"` cannot be combined with windows, and
+`RingEngine.request_flush()` is refused on a ring with windows.
 
 When a hook uses a device gate, the integration must apply the same selection
 before host reservation and descriptor publication. A gated-off occurrence is
@@ -638,6 +657,23 @@ after admission at its next submit and at the checked flush, as the reference
 adapter does, so such a loss also latches the runtime. Ring failures that are
 not sink refusals, such as a CUDA error in the drain, raise under both
 policies.
+
+A window resume (`set_d2h_window_suspended(False)`) whose flush does not
+finish within `timeout_s` (the stream wait counts against it), typically
+because a slow sink or record copy does not free staging in time, latches
+the runtime the same way: under `"raise"` the call raises `TimeoutError`,
+under `"disable_capture"` it returns. Either way the windows stay suspended.
+After any latch, window switches return without doing anything, so the
+drain keeps the mode it had at the latch, and every record the sink has not
+taken yet, including those the resume could not flush, is never stored
+(under `"disable_capture"` it is discarded and counted). A resume that finds
+a record reserved before or during it but not published, or a switch the
+drain cannot take within `timeout_s` plus the drain grace described below
+(for example while a batch already waits for staging), is a ring failure: it raises under both
+policies and the runtime cannot be reused. A stream wait that times out
+raises `RuntimeError` without latching or recording anything, as does a
+switch on a stopped engine. A latch does not interrupt a sink `submit` that
+is already blocked.
 
 A slow sink reaches the forward as a stall instead: a reservation that does
 not fit waits for the drain, which waits for the sink.
