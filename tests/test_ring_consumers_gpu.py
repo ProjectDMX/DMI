@@ -4,7 +4,8 @@ Producers write through the ring; a SliceQueue, a BatchQueue or a Python
 callable receives the result.  Checks the batch handoff's segments table,
 capture leases and timestamps, the delivery barrier through the consumer,
 consumer-failure accounting, the nonblocking flush hint, barriers on a
-stopped ring, and the MonitoringEngine consumer wiring.
+stopped ring, the ``prepare_step`` reservation keyword, and the
+MonitoringEngine consumer wiring.
 
 Needs CUDA and the full native backend.  Memory use is a few MiB.
 """
@@ -232,6 +233,29 @@ def test_request_flush_expedites_reserved_tasks():
         assert _wait_for(lambda: len(delivered) == 6)
     finally:
         rig.close()
+
+
+def test_prepare_step_reserve_keyword_controls_the_reservation():
+    from dmi.transport import native as ne
+
+    engine = ne.RingEngine(_config(ne), lambda *args: None)
+    engine.init(0)
+    engine.start()
+    try:
+        step = 4 * ne.PAYLOAD_ALIGN
+        capacity = engine.available_capacity()
+        slots = engine.available_task_slots()
+        assert engine.prepare_step(step, 1, reserve=False) == 0
+        assert (engine.available_capacity(), engine.available_task_slots()) == (
+            capacity, slots)
+        assert engine.prepare_step(step, 1) == 0                # reserves by default
+        assert (engine.available_capacity(), engine.available_task_slots()) == (
+            capacity - step, slots - 1)
+        assert engine.prepare_step(step, 1, reserve=True) == 0
+        assert (engine.available_capacity(), engine.available_task_slots()) == (
+            capacity - 2 * step, slots - 2)
+    finally:
+        engine.stop()
 
 
 def test_barriers_on_a_stopped_ring_raise():
