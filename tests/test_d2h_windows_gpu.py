@@ -9,6 +9,9 @@
 * Ring-full waits count toward the batched fallback; oversized
   reservations do not.
 * Pattern activation is logged only with ``debug_enabled``.
+* Suspending keeps delivering records (batched) and resuming returns to the
+  active pattern; a terminal fallback is never left; invalid timeouts and
+  calls during CUDA graph capture are refused.
 """
 
 from __future__ import annotations
@@ -151,6 +154,8 @@ def test_windows_are_off_by_default():
             run.runtime.define_d2h_window_pattern(period=4, windows=[(0, 2)])
         with pytest.raises(RuntimeError, match="not enabled"):
             run.runtime.advance_boundary()
+        with pytest.raises(RuntimeError, match="not enabled"):
+            run.runtime.set_d2h_window_suspended(True)
         source = torch.arange(4 * KiB, dtype=torch.float32).cuda()
         for _ in range(3):
             run.emit(source)
@@ -264,7 +269,94 @@ def test_pattern_activation_is_logged_only_with_debug(capfd, debug):
     try:
         capfd.readouterr()
         run.activate(period=4, windows=[(0, 2)])
-        err = capfd.readouterr().err
+        # The drain logs right after it switches the mode activate() waits for.
+        err = ""
+        deadline = time.monotonic() + (5.0 if debug else 0.2)
+        while time.monotonic() < deadline:
+            err += capfd.readouterr().err
+            if "[d2h_window] active version=" in err:
+                break
+            time.sleep(0.01)
+        err += capfd.readouterr().err
         assert err.count("[d2h_window] active version=") == (1 if debug else 0)
+    finally:
+        run.close()
+
+
+def test_records_are_delivered_while_suspended_and_resume_reactivates():
+    from dmi.transport import native
+
+    run = _Run(payload_bytes=1 << 20, windows=_windows())
+    try:
+        run.activate(period=4, windows=[(0, 2)])
+        ring = run.engine._ring_engine
+        sources = []
+        run.runtime.set_d2h_window_suspended(True)
+        assert ring.d2h_window_suspended() is True
+        for index in range(6):
+            source = (torch.arange(KiB, dtype=torch.float32) + index).cuda()
+            sources.append(source.cpu())
+            run.emit(source)
+        torch.cuda.synchronize()
+        # Suspended drains in batches of one entry, without boundaries.
+        deadline = time.monotonic() + 10.0
+        while len(run.target.copies) < len(sources):
+            assert time.monotonic() < deadline, len(run.target.copies)
+            time.sleep(0.001)
+        run.runtime.set_d2h_window_suspended(False)
+        assert ring.d2h_window_suspended() is False
+        assert run.snapshot().mode == native.D2HWindowMode.ENABLED_ACTIVE
+        for index in range(6, 10):
+            source = (torch.arange(KiB, dtype=torch.float32) + index).cuda()
+            sources.append(source.cpu())
+            run.emit(source)
+            run.runtime.advance_boundary()
+        run.engine.flush_and_wait(60.0)
+        assert len(run.target.copies) == len(sources)
+        for got, want in zip(run.target.copies, sources):
+            assert torch.equal(got.reshape(-1).view(torch.uint8),
+                               want.reshape(-1).view(torch.uint8))
+    finally:
+        run.close()
+
+
+def test_resume_never_leaves_a_terminal_fallback():
+    from dmi.transport import native
+
+    run = _Run(payload_bytes=64 * KiB, windows=_windows(threshold=1))
+    try:
+        run.activate(period=4, windows=[(0, 1)])
+        source = torch.arange(4 * KiB, dtype=torch.float32).cuda()
+        for _ in range(8):
+            run.emit(source)
+        run.engine.flush_and_wait(60.0)
+        assert run.snapshot().mode == native.D2HWindowMode.ENABLED_FALLBACK
+        run.runtime.set_d2h_window_suspended(True)
+        run.runtime.set_d2h_window_suspended(False)
+        assert run.snapshot().mode == native.D2HWindowMode.ENABLED_FALLBACK
+    finally:
+        run.close()
+
+
+@pytest.mark.parametrize("timeout", [0.0, -1.0, float("nan"), float("inf")])
+def test_suspend_rejects_an_invalid_timeout(timeout):
+    run = _Run(payload_bytes=1 << 20, windows=_windows())
+    try:
+        with pytest.raises(ValueError, match="finite and positive"):
+            run.runtime.set_d2h_window_suspended(True, timeout_s=timeout)
+    finally:
+        run.close()
+
+
+def test_suspend_is_refused_during_cuda_graph_capture():
+    run = _Run(payload_bytes=1 << 20, windows=_windows())
+    try:
+        graph = torch.cuda.CUDAGraph()
+        stream = torch.cuda.Stream()
+        with torch.cuda.stream(stream):
+            with pytest.raises(RuntimeError, match="graph capture"):
+                with torch.cuda.graph(graph, stream=stream):
+                    run.runtime.set_d2h_window_suspended(True)
+        assert run.engine._ring_engine.d2h_window_suspended() is False
     finally:
         run.close()

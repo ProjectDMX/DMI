@@ -87,6 +87,11 @@ public:
     // the GPU passes an event recorded now on `stream` (the producers of
     // those records were enqueued on it before this call).  Non-blocking.
     void allow_flush_step(uint64_t records, cudaStream_t stream);
+    // Entry is non-flushing. Return flushes/checks the producer prefix first;
+    // caller must await its framework stream before requesting return.
+    bool set_window_suspended_until(bool suspended, uint64_t target_task_head,
+                                   std::chrono::steady_clock::time_point deadline);
+    bool window_suspended() const noexcept { return window_suspended_.load(); }
 
     // Submit a CPU-direct tensor to drain -> p2p pipeline.
     // The tensor is already in pageable CPU memory; skips D2H and staging.
@@ -190,6 +195,12 @@ private:
     std::condition_variable pause_entry_cv_;
     std::exception_ptr      drain_failure_;                  // guarded by mu_
     std::condition_variable flush_done_cv_;
+    uint64_t window_request_generation_{0}; // guarded by mu_
+    uint64_t window_ack_generation_{0};     // guarded by mu_
+    bool window_requested_suspended_{false};
+    uint64_t window_target_task_head_{0};
+    std::chrono::steady_clock::time_point window_request_deadline_{};
+    std::atomic<bool> window_suspended_{false};
 
     // Step-gated drain grants (producing thread -> drain thread), guarded by
     // mu_.  allowed_records_ is the drain thread's own running total of
@@ -217,8 +228,10 @@ private:
 
     // Drain all pending entries -- called by the drain thread for an
     // outstanding flush generation.  Flushes repeatedly until empty.
-    bool do_full_flush();
+    bool do_full_flush(std::chrono::steady_clock::time_point deadline =
+                          std::chrono::steady_clock::time_point::max());
     bool do_window_decision();
+    void process_window_request();
 
     // Step-gated drain: flush records until the record tail reaches
     // allowed_records_.  Called by the drain thread after a grant's event.
