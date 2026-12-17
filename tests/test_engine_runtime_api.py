@@ -285,6 +285,9 @@ def test_create_record_runtime_is_additive_and_uses_active_transport(monkeypatch
         def configure_record_schema(self, schema):
             self._record_schema = schema
 
+        def reserve_and_submit_records(self, *_args, **_kwargs):
+            raise AssertionError("nothing may be submitted")
+
     class _Factory:
         @staticmethod
         def create_record(config, host, **_options):
@@ -463,6 +466,9 @@ def test_explicit_record_sink_lease_is_owned_by_native_ring(monkeypatch):
 
         def configure_record_schema(self, schema):
             self._record_schema = schema
+
+        def reserve_and_submit_records(self, *_args, **_kwargs):
+            raise AssertionError("nothing may be submitted")
 
     fake_transport_module = ModuleType("dmi.transport.ring")
     fake_transport_module.RingTransport = _FakeTransport
@@ -823,6 +829,9 @@ def test_capture_backend_defaults_to_the_native_pack_sink(monkeypatch, tmp_path)
         def configure_record_schema(self, schema):
             self._record_schema = schema
 
+        def reserve_and_submit_records(self, *_args, **_kwargs):
+            raise AssertionError("nothing may be submitted")
+
     fake_transport_module = ModuleType("dmi.transport.ring")
     fake_transport_module.RingTransport = _FakeTransport
     fake_transport_module.activate = activated.append
@@ -954,6 +963,9 @@ def _record_ring_fakes(monkeypatch, *, create_record, activate, deactivated):
 
         def configure_record_schema(self, schema):
             self._record_schema = schema
+
+        def reserve_and_submit_records(self, *_args, **_kwargs):
+            raise AssertionError("nothing may be submitted")
 
     fake_transport_module = ModuleType("dmi.transport.ring")
     fake_transport_module.RingTransport = _FakeTransport

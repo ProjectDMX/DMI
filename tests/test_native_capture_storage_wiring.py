@@ -548,6 +548,9 @@ def _capture_engine(monkeypatch, tmp_path, *, fail_ring=False,
         def configure_record_schema(self, schema):
             pass
 
+        def reserve_and_submit_records(self, *_args, **_kwargs):
+            raise AssertionError("nothing may be submitted")
+
         def flush_records_and_wait(self, timeout_s):
             events.append(("sink", "flush", timeout_s))
 

@@ -628,10 +628,19 @@ class RingTransport:
         self._record_schema = schema
         self._compiled_record_schema = compiled
 
-    def reserve_record(self, reservation_items: Any) -> int:
-        """Reserve ordered encoded-record producer entries."""
+    def _compile_record_layout(self, layout: str, varying: tuple[int, ...], payload: int) -> Any:
+        from .native import _load_extension
 
-        return int(self._ring_engine.reserve_record(tuple(reservation_items)))
+        return _load_extension()._compile_record_layout(
+            self._compiled_record_schema, layout, varying, payload,
+        )
+
+    def reserve_and_submit_records(
+        self, reservation_items: Any, descriptors: Any, *, submit_oversized: bool,
+    ) -> int:
+        return int(self._ring_engine.reserve_and_submit_records(
+            reservation_items, descriptors, self._compiled_record_schema, submit_oversized,
+        ))
 
     def begin_record_step(self) -> None:
         """Start a record step: a fresh stall budget for the next
@@ -644,13 +653,6 @@ class RingTransport:
         (see RecordRuntime.allow_flush_step)."""
 
         self._ring_engine.allow_flush_step()
-
-    def push_record_descriptors(self, descriptors: Any) -> None:
-        """Publish descriptors in the exact order of their producer tasks."""
-
-        self._ring_engine.push_record_descriptors(
-            tuple(descriptors), self._compiled_record_schema
-        )
 
     def submit_record_cpu_direct(self, output: Any, entry: Any) -> None:
         """Materialize one oversized physical output and submit it directly."""

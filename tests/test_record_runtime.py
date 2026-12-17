@@ -51,13 +51,12 @@ class _Transport:
     def configure_record_schema(self, schema):
         self.schema = schema
 
-    def reserve_record(self, items):
+    def reserve_and_submit_records(self, items, descriptors, *, submit_oversized):
         self.events.append(("reserve", tuple(items)))
         self.pending_tasks += len(items)
+        if submit_oversized or StepReservation(int(self.result)) is not StepReservation.OVERSIZED:
+            self.events.append(("descriptors", tuple(descriptors)))
         return int(self.result)
-
-    def push_record_descriptors(self, descriptors):
-        self.events.append(("descriptors", tuple(descriptors)))
 
     def submit_record_cpu_direct(self, output, entry):
         self.events.append(("direct", output, entry))
