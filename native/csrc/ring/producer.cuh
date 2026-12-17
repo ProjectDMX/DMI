@@ -182,6 +182,9 @@ static constexpr uint32_t PRODUCER_BLOCK_DIM = 256;
 // Record-only row packers use one block per logical output row and cap the
 // grid so a conservative upper bound cannot create an unbounded launch.
 static constexpr uint32_t RECORD_PACK_MAX_BLOCKS = 1024;
+// Segmented pack: segment tables up to this size are staged in shared memory
+// and copied unit-parallel; larger tables use the row-by-row walk.
+static constexpr uint32_t SEGMENT_PACK_SHARED_SEGMENTS = 1024;
 
 // Static: copy all `nbytes`; no actual_dev_ptr, no row_bytes.
 __global__ void producer_static_kernel(

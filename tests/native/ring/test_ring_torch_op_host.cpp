@@ -2,8 +2,8 @@
 //
 // native/csrc/ring/ring_torch_op.cpp is compiled unchanged against CPU-only
 // Torch and tests/native/ring/cpu_cuda_stub/ (CUDA runtime API and
-// <ATen/cuda/CUDAContext.h> stand-ins), and linked with this file, which
-// supplies a recording RingEnginePy double.  Tensors are host buffers tagged
+// <ATen/cuda/CUDAContext.h> / <c10/cuda/CUDAGuard.h> stand-ins), and linked
+// with this file, which supplies a recording RingEnginePy double.  Tensors are host buffers tagged
 // as CUDA device 0 (from_blob with a target device), so the ops' own argument
 // validation runs; nothing is ever launched.  tests/test_ring_torch_op_host.py
 // builds it as a shared library and drives it through the C entry points
@@ -16,6 +16,7 @@
 #include <string>
 #include <vector>
 
+#include "mask_shard_ranges.h"
 #include "producer.cuh"
 #include "ring_engine_py.h"
 #include "ring_torch_op.h"
@@ -115,6 +116,14 @@ void RingEnginePy::register_capture_node(uint64_t graph, int hook_type,
 void RingEnginePy::note_capture_anomaly() { ++g_engine.anomalies; }
 
 }  // namespace ring_py
+
+// The engine-independent mask-shard op launches directly; this harness never
+// drives it, so reaching this is an anomaly.
+void ring::launch_mask_shard_segment_ranges(
+    const bool*, int64_t, int64_t, int64_t, const ShardSelection&, int64_t*,
+    int64_t*, int64_t*, cudaStream_t) {
+    ++g_engine.anomalies;
+}
 
 // ---------------------------------------------------------------------------
 // Fixture tensors: fp32 x[ROWS, HIDDEN] and the per-op side tensors, all host

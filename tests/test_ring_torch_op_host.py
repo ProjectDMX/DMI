@@ -212,7 +212,8 @@ def op_results(tmp_path_factory):
          "-Wl,--no-undefined",
          f"-D_GLIBCXX_USE_CXX11_ABI={int(torch.compiled_with_cxx11_abi())}",
          # The stub directory comes first: it shadows the CUDA runtime and
-         # <ATen/cuda/CUDAContext.h>, so no CUDA toolkit header is used.
+         # <ATen/cuda/CUDAContext.h> and <c10/cuda/CUDAGuard.h>, so no CUDA
+         # toolkit header is used.
          f"-I{TESTS_DIR / 'cpu_cuda_stub'}", f"-I{RING_DIR}",
          f"-I{RING_DIR.parent}", f"-I{torch_root / 'include'}",
          f"-I{torch_root / 'include' / 'torch' / 'csrc' / 'api' / 'include'}",
