@@ -10,6 +10,7 @@
 #include "ring/producer.cuh"
 #include "ring/recurring_d2h_grant_controller.h"
 #include "ring/ring_alloc.h"
+#include "ring/ring_engine.h"
 #include "ring/ring_engine_py.h"
 #include "ring/record_sink.h"
 
@@ -2024,49 +2025,94 @@ static void test_stop_ends_a_resume_waiting_for_staging() {
 }
 
 static void test_window_switch_timeout_under_staging_pressure() {
-    banner("phase-switch timeout under host backpressure remains stopped safely");
-    auto cfg = make_config(64);
+    banner("resume timeout under host backpressure stays suspended and keeps the batch");
+    auto cfg = make_config(128);
+    cfg.pinned_staging_bytes = 64;  // one record fills staging, not the ring
+    cfg.recurring_d2h_windows.fallback_entry_threshold = 0;  // never batch
     ring::D2HWindowModeController mode(3);
     OneAdmissionController controller(64);
     controller.enabled = false;
     DrainHarness h(cfg, &controller, &mode);
     EXPECT(h.drain->set_window_suspended_until(true, 0,
         std::chrono::steady_clock::now() + std::chrono::seconds(2)));
-    auto* device = upload(pattern(64, 7), h.stream);
+    const auto first = pattern(64, 7);
+    const auto second = pattern(64, 9);
+    auto* device_first = upload(first, h.stream);
+    auto* device_second = upload(second, h.stream);
     h.drain->reserve(64, 1);
-    ring::launch_producer_static(h.allocated.state(), device, 64, 0, h.stream);
+    ring::launch_producer_static(h.allocated.state(), device_first, 64, 0, h.stream);
     CUDA_CHECK(cudaStreamSynchronize(h.stream));
-    h.drain->notify();
+    h.drain->force_flush_and_wait();
     auto n = h.drain->wait_for_tasks();
     std::vector<ring::DrainTask> held;
     h.drain->pop_tasks(n, held); // Keep all staging bytes busy.
     h.drain->reserve(64, 1);
-    ring::launch_producer_static(h.allocated.state(), device, 64, 0, h.stream);
+    ring::launch_producer_static(h.allocated.state(), device_second, 64, 0, h.stream);
     CUDA_CHECK(cudaStreamSynchronize(h.stream));
-    h.drain->notify();
-    bool timed_out = false;
-    try {
-        timed_out = !h.drain->set_window_suspended_until(false, 2,
-            std::chrono::steady_clock::now() + std::chrono::milliseconds(20));
-    } catch (const std::runtime_error& error) {
-        timed_out = std::string(error.what()).find("timed out") != std::string::npos;
-    }
-    EXPECT(timed_out);
+
+    // The resume flush cannot get staging by the deadline: it reports a
+    // timeout, stays suspended and does not fail the drain.
+    EXPECT(!h.drain->set_window_suspended_until(false, 2,
+        std::chrono::steady_clock::now() + std::chrono::milliseconds(20)));
     EXPECT(h.drain->window_suspended());
     bool failed = false;
     try { h.drain->rethrow_drain_failure(); }
     catch (const std::runtime_error&) { failed = true; }
-    EXPECT(failed);
-    // The drain may still wait for staging in the batching flush; release
-    // the held bytes so stop() can join it.
+    EXPECT(!failed);
+
+    // The timed-out batch stayed pending: once staging frees it is
+    // delivered exactly once, and a retried resume succeeds.
     for (const auto& task : held) h.release(task);
+    h.drain->force_flush_and_wait();
+    std::vector<ring::DrainTask> rest;
+    h.drain->pop_tasks(h.drain->wait_for_tasks(), rest);
+    EXPECT(rest.size() == 1);
+    if (rest.size() == 1) {
+        EXPECT(rest[0].data_len1 + rest[0].data_len2 == second.size());
+        EXPECT(std::memcmp(rest[0].data_ptr1, second.data(), rest[0].data_len1) == 0);
+    }
+    EXPECT(h.drain->set_window_suspended_until(false, 2,
+        std::chrono::steady_clock::now() + std::chrono::seconds(2)));
+    EXPECT(!h.drain->window_suspended());
+    for (const auto& task : rest) h.release(task);
     h.drain->stop();
-    CUDA_CHECK(cudaFree(device));
+    CUDA_CHECK(cudaFree(device_first));
+    CUDA_CHECK(cudaFree(device_second));
+}
+
+static void test_record_engine_refuses_windows_with_step_gated_drain() {
+    banner("windows with a step-gated drain are refused at ring creation");
+    auto cfg = make_config(4096);
+    cfg.drain_step_gated = true;
+    cfg.recurring_d2h_windows.enabled = true;
+    bool refused = false;
+    try {
+        ring::RingEngine engine(cfg, std::shared_ptr<ring::RecordSinkLease>{},
+                                ring::RecordFailurePolicy::kRaiseAtProducer);
+    } catch (const std::invalid_argument& error) {
+        refused = std::string(error.what()).find("step_gated") != std::string::npos;
+    }
+    EXPECT(refused);
+
+    ring_py::RingConfig py_cfg;
+    py_cfg.task_ring_entries = 16;
+    py_cfg.payload_ring_bytes = 4096;
+    py_cfg.pinned_staging_bytes = 4096;
+    py_cfg.drain_policy = "step_gated";
+    py_cfg.recurring_d2h_windows.enabled = true;
+    refused = false;
+    try {
+        ring_py::RingEnginePy engine(py_cfg, std::shared_ptr<ring::RecordSink>{});
+    } catch (const std::invalid_argument& error) {
+        refused = std::string(error.what()).find("step_gated") != std::string::npos;
+    }
+    EXPECT(refused);
 }
 
 int main() {
     test_suspended_capacity_flush_does_not_count();
     test_window_switch_timeout_under_staging_pressure();
+    test_record_engine_refuses_windows_with_step_gated_drain();
     test_stop_ends_a_resume_waiting_for_staging();
     test_window_fallback_default_and_zero_bytes(false);
     test_window_fallback_default_and_zero_bytes(true);

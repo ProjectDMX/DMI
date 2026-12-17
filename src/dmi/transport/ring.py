@@ -702,7 +702,13 @@ class RingTransport:
             raise ValueError("D2H policy timeout must be finite and positive")
         if self._d2h_window_marker is None:
             raise RuntimeError("recurring D2H windows are not enabled")
-        self._ring_engine.set_d2h_window_suspended(bool(suspended), max(1, math.ceil(timeout_s * 1000)))
+        completed = self._ring_engine.set_d2h_window_suspended(
+            bool(suspended), max(1, math.ceil(timeout_s * 1000)))
+        # A resume that timed out on the sink latched a capture failure;
+        # the runtime's failure_policy decides whether the caller sees it.
+        if (completed is False
+                and self._ring_engine.capture_status()["failure_policy"] == "raise"):
+            raise TimeoutError("timed out resuming recurring D2H windows")
 
     def advance_boundary(self) -> None:
         """Publish one ordered framework boundary."""

@@ -89,6 +89,8 @@ public:
     void allow_flush_step(uint64_t records, cudaStream_t stream);
     // Entry is non-flushing. Return flushes/checks the producer prefix first;
     // caller must await its framework stream before requesting return.
+    // False: the resume flush did not finish by the deadline; windows stay
+    // suspended and the drain stays usable.
     bool set_window_suspended_until(bool suspended, uint64_t target_task_head,
                                    std::chrono::steady_clock::time_point deadline);
     bool window_suspended() const noexcept { return window_suspended_.load(); }
@@ -201,6 +203,7 @@ private:
     uint64_t window_target_task_head_{0};
     std::chrono::steady_clock::time_point window_request_deadline_{};
     std::atomic<bool> window_suspended_{false};
+    bool window_switch_timed_out_{false};   // guarded by mu_; last resume
 
     // Step-gated drain grants (producing thread -> drain thread), guarded by
     // mu_.  allowed_records_ is the drain thread's own running total of
@@ -228,8 +231,11 @@ private:
 
     // Drain all pending entries -- called by the drain thread for an
     // outstanding flush generation.  Flushes repeatedly until empty.
+    // With a deadline, a batch whose staging wait passes it stays pending,
+    // *timed_out is set and the flush returns.
     bool do_full_flush(std::chrono::steady_clock::time_point deadline =
-                          std::chrono::steady_clock::time_point::max());
+                          std::chrono::steady_clock::time_point::max(),
+                       bool* timed_out = nullptr);
     bool do_window_decision();
     void process_window_request();
 

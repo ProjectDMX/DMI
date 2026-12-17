@@ -12,10 +12,15 @@
 * Suspending keeps delivering records (batched) and resuming returns to the
   active pattern; a terminal fallback is never left; invalid timeouts and
   calls during CUDA graph capture are refused.
+* Windows with ``drain_policy="step_gated"`` are refused at ring creation, and
+  ``RingEngine.request_flush()`` is refused on a ring with windows.
+* A resume that times out on a slow sink is a capture failure: the
+  runtime's ``failure_policy`` decides, and windows stay suspended.
 """
 
 from __future__ import annotations
 
+import threading
 import time
 
 import pytest
@@ -47,6 +52,18 @@ class _CopyTarget:
 
     def _rethrow_capture(self):
         pass
+
+
+class _GatedTarget(_CopyTarget):
+    """Blocks every submit until ``gate`` is set: a stalled sink."""
+
+    def __init__(self):
+        super().__init__()
+        self.gate = threading.Event()
+
+    def _submit_capture(self, metadata_json, payload):
+        self.gate.wait(60.0)
+        super()._submit_capture(metadata_json, payload)
 
 
 class _HookRuntime:
@@ -92,7 +109,9 @@ def _windows(threshold=3):
 class _Run:
     """A record ring with a reference sink and one HookPointV1."""
 
-    def __init__(self, *, payload_bytes, windows=None, model_id="w"):
+    def __init__(self, *, payload_bytes, windows=None, model_id="w",
+                 staging_bytes=None, target=None, failure_policy="raise",
+                 drain_policy=None, no_batching=False):
         from dmi.api.v1 import (
             HookPointV1, HookSpecV1, MonitoringEngine, RingConfig, TransportSpec,
         )
@@ -102,14 +121,26 @@ class _Run:
         config = RingConfig()
         config.task_ring_entries = 64
         config.payload_ring_bytes = payload_bytes
-        config.pinned_staging_bytes = payload_bytes
+        config.pinned_staging_bytes = staging_bytes or payload_bytes
+        if no_batching:
+            # Records stay in the ring until a forced or resume flush.
+            config.drain_flush_payload_ratio = 0.0
+            config.drain_flush_entry_threshold = 0
+            config.drain_flush_timeout_us = 0
+        if drain_policy is not None:
+            config.drain_policy = drain_policy
         if windows is not None:
             config.recurring_d2h_windows = windows
         record_format = CaptureRecordFormat()
-        self.target = _CopyTarget()
+        self.target = target if target is not None else _CopyTarget()
         sink = native.ReferencePythonCaptureSink(self.target, record_format.LAYOUT_NAME)
         self.engine = MonitoringEngine(model_id=model_id, ring_config=config)
-        self.runtime = self.engine.create_record_runtime(record_format, record_sink=sink)
+        try:
+            self.runtime = self.engine.create_record_runtime(
+                record_format, record_sink=sink, failure_policy=failure_policy)
+        except BaseException:
+            self.engine.close()
+            raise
         self.hook = HookPointV1(HookSpecV1("w", (TransportSpec("w"),)))
         self.hook_runtime = _HookRuntime(self.runtime)
         self.runtime.bind_hook(self.hook, hook_runtime=self.hook_runtime)
@@ -359,4 +390,88 @@ def test_suspend_is_refused_during_cuda_graph_capture():
                     run.runtime.set_d2h_window_suspended(True)
         assert run.engine._ring_engine.d2h_window_suspended() is False
     finally:
+        run.close()
+
+
+def test_windows_with_a_step_gated_drain_are_refused():
+    with pytest.raises(ValueError, match="step_gated"):
+        _Run(payload_bytes=1 << 20, windows=_windows(), drain_policy="step_gated")
+    # Each on its own is accepted.
+    for run in (_Run(payload_bytes=1 << 20, drain_policy="step_gated"),
+                _Run(payload_bytes=1 << 20, windows=_windows())):
+        run.close()
+
+
+def test_request_flush_is_refused_on_a_ring_with_windows():
+    from dmi.transport import native
+
+    def refused(run):
+        with pytest.raises(RuntimeError) as error:
+            run.engine._ring_engine.request_flush()
+        assert "MonitoringEngine.flush_and_wait()" in str(error.value)
+        assert "set_d2h_window_suspended(True)" in str(error.value)
+
+    run = _Run(payload_bytes=1 << 20, windows=_windows())
+    try:
+        refused(run)                                   # no pattern yet
+        run.activate(period=4, windows=[(0, 2)])
+        refused(run)                                   # active
+        run.runtime.set_d2h_window_suspended(True)
+        refused(run)                                   # suspended
+    finally:
+        run.close()
+
+    run = _Run(payload_bytes=64 * KiB, windows=_windows(threshold=1))
+    try:
+        run.activate(period=4, windows=[(0, 1)])
+        source = torch.arange(4 * KiB, dtype=torch.float32).cuda()
+        for _ in range(8):
+            run.emit(source)
+        run.engine.flush_and_wait(60.0)
+        assert run.snapshot().mode == native.D2HWindowMode.ENABLED_FALLBACK
+        refused(run)                                   # terminal fallback
+    finally:
+        run.close()
+
+
+@pytest.mark.parametrize("policy", ["raise", "disable_capture"])
+def test_resume_timeout_on_a_slow_sink_follows_failure_policy(policy):
+    windows = _windows()
+    windows.fallback_entry_threshold = 0
+    target = _GatedTarget()
+    # 16 KiB records, 32 KiB staging: with the sink stalled the resume flush
+    # cannot place the whole backlog in staging.
+    run = _Run(payload_bytes=256 * KiB, staging_bytes=32 * KiB, windows=windows,
+               target=target, failure_policy=policy, no_batching=True)
+    ring = run.engine._ring_engine
+    try:
+        run.runtime.set_d2h_window_suspended(True)
+        for index in range(4):
+            run.emit(torch.full((4 * KiB,), float(index), device="cuda"))
+        torch.cuda.synchronize()
+        started = time.monotonic()
+        if policy == "raise":
+            with pytest.raises(TimeoutError):
+                run.runtime.set_d2h_window_suspended(False, timeout_s=0.3)
+        else:
+            run.runtime.set_d2h_window_suspended(False, timeout_s=0.3)
+        assert time.monotonic() - started < 5.0
+        assert ring.d2h_window_suspended() is True
+        status = ring.capture_status()
+        assert status["failed"] is True
+        assert "resume timed out" in status["failure"]
+        # Later switches are no-ops; windows stay suspended.
+        run.runtime.set_d2h_window_suspended(False, timeout_s=0.3)
+        assert ring.d2h_window_suspended() is True
+        target.gate.set()
+        if policy == "raise":
+            with pytest.raises(RuntimeError, match="resume timed out"):
+                run.emit(torch.zeros(4 * KiB, device="cuda"))
+        else:
+            run.emit(torch.zeros(4 * KiB, device="cuda"))
+            with pytest.raises(RuntimeError, match="resume timed out"):
+                run.engine.flush_and_wait(60.0)
+            assert ring.capture_status()["discarded_descriptors"] >= 1
+    finally:
+        target.gate.set()
         run.close()

@@ -10,6 +10,7 @@
 #include "publication_word.h"
 #include "ring_config.h"
 #include "ring_debug.h"
+#include "record_stall_budget.h"
 
 #include <ATen/ATen.h>
 #include <cassert>
@@ -278,18 +279,25 @@ bool DrainThread::set_window_suspended_until(
     const auto generation = ++window_request_generation_;
     notified_ = true;
     cv_.notify_one();
-    const bool ready = flush_done_cv_.wait_until(lk, deadline, [&] {
+    // The drain answers by the deadline unless one batch already in flight
+    // (its D2H copy and sync are not deadline-bounded) holds it: allow the
+    // drain grace on top.  No answer by then is a stuck drain.
+    const auto answer_by = deadline + std::chrono::duration_cast<
+        std::chrono::steady_clock::duration>(
+            record_drain_grace(ring_.payload_cap, staging_.capacity()));
+    const bool ready = flush_done_cv_.wait_until(lk, answer_by, [&] {
         return window_ack_generation_ >= generation || drain_failure_ || !running_;
     });
     if (drain_failure_) std::rethrow_exception(drain_failure_);
     if (!running_) throw std::runtime_error("drain stopped during D2H policy switch");
     if (!ready) {
         lk.unlock();
-        record_drain_failure(std::make_exception_ptr(
-            std::runtime_error("D2H policy switch timed out; runtime cannot be reused")));
-        return false;
+        auto failure = std::make_exception_ptr(std::runtime_error(
+            "D2H policy switch: the drain did not answer; runtime cannot be reused"));
+        record_drain_failure(failure);
+        std::rethrow_exception(failure);
     }
-    return true;
+    return !window_switch_timed_out_;
 }
 
 void DrainThread::process_window_request() {
@@ -310,26 +318,32 @@ void DrainThread::process_window_request() {
     } else {
         // Still suspended. This entire command runs between drain batches,
         // so no separate externally-held pause (or resume waiter) is needed.
-        do_full_flush(deadline);
-        rethrow_record_reclaim_failure();
-        apply_pending_record_reclaims();
-        {
+        bool timed_out = false;
+        do_full_flush(deadline, &timed_out);
+        if (!timed_out) {
+            rethrow_record_reclaim_failure();
+            apply_pending_record_reclaims();
             std::lock_guard<std::mutex> lk(mgmt_mu_);
             if (cpu_task_head_ != target || cpu_task_tail_ != target ||
                 !pending_task_reclaims_.empty() || pending_entries_ != 0 ||
                 cpu_payload_head_ != cpu_payload_tail_committed_)
                 throw std::runtime_error("D2H resume found incomplete producer publications");
         }
-        // A caller timeout latches a failure; never resume learning afterwards.
         std::lock_guard<std::mutex> lk(mu_);
         if (drain_failure_) std::rethrow_exception(drain_failure_);
-        if (!running_ || std::chrono::steady_clock::now() >= deadline)
-            throw std::runtime_error("D2H resume stopped or timed out");
-        if (grant_controller_) grant_controller_->resume_learning();
-        window_suspended_.store(false);
+        if (!running_) throw std::runtime_error("D2H resume stopped");
+        // A slow sink: stay suspended (learned grants kept, batched drain
+        // continues) and report the timeout to the caller.
+        window_switch_timed_out_ =
+            timed_out || std::chrono::steady_clock::now() >= deadline;
+        if (!window_switch_timed_out_) {
+            if (grant_controller_) grant_controller_->resume_learning();
+            window_suspended_.store(false);
+        }
     }
     {
         std::lock_guard<std::mutex> lk(mu_);
+        if (suspended) window_switch_timed_out_ = false;
         window_ack_generation_ = generation;
     }
     flush_done_cv_.notify_all();
@@ -550,7 +564,8 @@ void DrainThread::submit_cpu_direct(at::Tensor cpu_tensor, uint64_t tensor_bytes
 // ---------------------------------------------------------------------------
 // do_full_flush -- drain all pending entries.  Called by drain thread only.
 // ---------------------------------------------------------------------------
-bool DrainThread::do_full_flush(std::chrono::steady_clock::time_point deadline) {
+bool DrainThread::do_full_flush(std::chrono::steady_clock::time_point deadline,
+                                bool* timed_out) {
     bool moved_data = false;
     for (;;) {
         uint64_t flush_count = 0, flush_bytes = 0;
@@ -565,18 +580,32 @@ bool DrainThread::do_full_flush(std::chrono::steady_clock::time_point deadline) 
                 flush_count++;
             }
             if (flush_count == 0) break;
-            flush_state_update(flush_count, flush_bytes);
         }
+        // Wait for staging before releasing ring slots: a batch whose wait
+        // ends early stays pending.  Only this thread moves the tails and
+        // scanned_, so the batch chosen above is still the ring's prefix.
         {
             std::unique_lock<std::mutex> lk(staging_mu_);
             if (deadline == std::chrono::steady_clock::time_point::max()) {
                 telemetry_.wait_for_space(staging_cv_, lk,
                     [&] { return staging_.free_bytes() >= flush_bytes; });
-            } else if (!telemetry_.wait_for_space_until(staging_cv_, lk, deadline, [&] {
-                           return staging_.free_bytes() >= flush_bytes || !running_;
-                       }) || !running_) {
-                throw std::runtime_error("D2H resume waiting for staging stopped or timed out");
+            } else {
+                const bool ready = telemetry_.wait_for_space_until(
+                    staging_cv_, lk, deadline, [&] {
+                        return staging_.free_bytes() >= flush_bytes || !running_;
+                    });
+                if (!running_) {
+                    throw std::runtime_error("D2H resume waiting for staging stopped");
+                }
+                if (!ready) {
+                    if (timed_out) *timed_out = true;
+                    return moved_data;
+                }
             }
+        }
+        {
+            std::lock_guard<std::mutex> lk(mgmt_mu_);
+            flush_state_update(flush_count, flush_bytes);
         }
         enqueue_d2h(flush_bytes);
         sync_stream();
@@ -847,8 +876,8 @@ void DrainThread::loop() {
         }
 
         try {
-            process_window_request();
-            if (do_window_decision()) {
+            if (grant_controller_) process_window_request();
+            if (grant_controller_ && do_window_decision()) {
                 std::unique_lock<std::mutex> lk(mu_);
                 auto pred = [this] {
                     return notified_ ||

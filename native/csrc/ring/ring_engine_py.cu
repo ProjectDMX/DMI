@@ -454,6 +454,11 @@ static ring::RingConfig convert(const RingConfig& c) {
             c.drain_policy + "'");
     }
     r.recurring_d2h_windows       = c.recurring_d2h_windows;
+    if (r.drain_step_gated && r.recurring_d2h_windows.enabled) {
+        // Both decide when the drain flushes; neither handles the other.
+        throw std::invalid_argument(
+            "recurring D2H windows cannot be combined with drain_policy 'step_gated'");
+    }
     return r;
 }
 
@@ -1418,6 +1423,16 @@ RingFlushStats RingEnginePy::get_stats() const {
 }
 
 bool RingEnginePy::request_flush() {
+    // Decided by the configuration, not the current window mode, so the
+    // result never depends on timing.  While windows schedule D2H the drain
+    // would never see the request.
+    if (impl_->engine.recurring_d2h_windows_enabled()) {
+        throw std::logic_error(
+            "RingEngine.request_flush() is not supported on a ring with "
+            "recurring D2H windows; use MonitoringEngine.flush_and_wait() to "
+            "flush and wait, or RecordRuntime.set_d2h_window_suspended(True) "
+            "to drain without windows");
+    }
     return impl_->engine.drain_thread().request_flush();
 }
 
@@ -1506,14 +1521,18 @@ void RingEnginePy::flush_and_wait() {
     impl_->engine.drain_thread().force_flush_and_wait();
 }
 
-void RingEnginePy::set_d2h_window_suspended(bool suspended, uint64_t timeout_ms) {
+bool RingEnginePy::set_d2h_window_suspended(bool suspended, uint64_t timeout_ms) {
     if (!impl_->engine.recurring_d2h_windows_enabled())
         throw std::logic_error("D2H policy switch requires recurring windows");
     if (timeout_ms == 0) throw std::invalid_argument("D2H policy timeout must be positive");
     auto& drain = impl_->engine.drain_thread();
     drain.rethrow_drain_failure();
     drain.rethrow_record_reclaim_failure();
-    if (drain.window_suspended() == suspended) return;
+    // After a capture failure the windows stay suspended; the failure itself
+    // is reported by the runtime under its failure_policy.
+    auto& consumer = impl_->engine.record_consumer();
+    if (consumer.failed()) return true;
+    if (drain.window_suspended() == suspended) return true;
     const auto deadline = record_flush_deadline(timeout_ms);
     const auto stream = at::cuda::getCurrentCUDAStream().stream();
     cudaStreamCaptureStatus capture_status;
@@ -1523,8 +1542,14 @@ void RingEnginePy::set_d2h_window_suspended(bool suspended, uint64_t timeout_ms)
     const auto target = drain.cpu_task_head();
     if (!suspended && !wait_for_stream_prefix_until(stream, deadline))
         throw std::runtime_error("D2H resume timed out waiting for producers; do not reuse runtime");
-    if (!drain.set_window_suspended_until(suspended, target, deadline))
-        throw std::runtime_error("D2H policy switch timed out; do not reuse runtime");
+    if (!drain.set_window_suspended_until(suspended, target, deadline)) {
+        // The sink did not take the backlog in time: a capture failure, so
+        // the runtime's failure_policy decides.  Windows stay suspended.
+        consumer.record_failure(std::make_exception_ptr(std::runtime_error(
+            "D2H window resume timed out waiting for the record sink")));
+        return false;
+    }
+    return true;
 }
 
 bool RingEnginePy::d2h_window_suspended() const {

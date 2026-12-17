@@ -21,6 +21,14 @@ RingConfig validate_legacy_config(const RingConfig& config) {
     return config;
 }
 
+RingConfig validate_record_config(const RingConfig& config) {
+    if (config.drain_step_gated && config.recurring_d2h_windows.enabled) {
+        throw std::invalid_argument(
+            "recurring D2H windows cannot be combined with drain_policy 'step_gated'");
+    }
+    return config;
+}
+
 int current_device() {
     int device = -1;
     const cudaError_t error = cudaGetDevice(&device);
@@ -121,7 +129,8 @@ bool RingEngine::drain_to_sink_and_wait_until(
 RingEngine::RingEngine(const RingConfig& cfg,
                        std::shared_ptr<RecordSinkLease> lease,
                        RecordFailurePolicy failure_policy)
-    : cfg_(cfg), ring_(cfg), record_sink_lease_(std::move(lease))
+    : cfg_(validate_record_config(cfg)), ring_(cfg),
+      record_sink_lease_(std::move(lease))
 {
     if (cfg_.payload_ring_bytes % PAYLOAD_ALIGN != 0) {
         throw std::runtime_error(

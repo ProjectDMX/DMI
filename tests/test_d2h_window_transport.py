@@ -103,3 +103,18 @@ def test_window_suspend_rejects_invalid_timeout(timeout):
     transport, _ = _transport_for_window_methods()
     with pytest.raises(ValueError):
         transport.set_d2h_window_suspended(True, timeout_s=timeout)
+
+
+@pytest.mark.parametrize(
+    "completed, policy, raises",
+    [(True, "raise", False), (False, "raise", True),
+     (True, "disable_capture", False), (False, "disable_capture", False)])
+def test_window_resume_timeout_follows_failure_policy(completed, policy, raises):
+    transport, _ = _transport_for_window_methods()
+    transport._ring_engine.set_d2h_window_suspended = lambda *a: completed
+    transport._ring_engine.capture_status = lambda: {"failure_policy": policy}
+    if raises:
+        with pytest.raises(TimeoutError):
+            transport.set_d2h_window_suspended(False, timeout_s=1.0)
+    else:
+        transport.set_d2h_window_suspended(False, timeout_s=1.0)

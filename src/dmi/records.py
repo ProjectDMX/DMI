@@ -273,6 +273,9 @@ class RecordRuntime(Generic[MetadataT]):
 
         Entry does not flush. Return waits for producers and D2H, not storage.
         Call outside graph capture on the stream ordering the producer prefix.
+        A resume that times out because the sink is slow is a capture
+        failure: ``TimeoutError`` under ``failure_policy="raise"``; under
+        ``"disable_capture"`` it returns and windows stay suspended.
         """
         self._transport.set_d2h_window_suspended(suspended, timeout_s=timeout_s)
 

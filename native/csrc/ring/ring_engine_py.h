@@ -319,6 +319,7 @@ public:
     // Nonblocking hint: flush the tasks already reserved as soon as they are
     // published, whatever the flush thresholds say.  Returns false when
     // nothing is reserved beyond the drain tail.
+    // Refused on a ring with recurring D2H windows.
     bool request_flush();
 
     // Pre-forward capacity check + conditional flush.
@@ -552,7 +553,9 @@ public:
         std::vector<ring::D2HWindowOffset> windows,
         std::optional<uint64_t> initial_counter = std::nullopt);
     bool recurring_d2h_windows_enabled() const;
-    void set_d2h_window_suspended(bool suspended, uint64_t timeout_ms = 600000);
+    // False: the resume timed out on the record sink; the capture failure is
+    // latched and windows stay suspended.
+    bool set_d2h_window_suspended(bool suspended, uint64_t timeout_ms = 600000);
     bool d2h_window_suspended() const;
     at::Tensor d2h_window_device_progress_tensor() const;
     at::Tensor d2h_window_cpu_visible_progress_tensor() const;
