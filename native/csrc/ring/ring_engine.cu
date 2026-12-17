@@ -2,7 +2,6 @@
 // it owns AllocatedRing which calls task_ring_init / cudaMemsetAsync).
 
 #include "ring_engine.h"
-#include "record_stall_budget.h"
 
 #include <charconv>
 #include <cstdlib>
@@ -172,15 +171,6 @@ RingEngine::RingEngine(const RingConfig& cfg,
             : std::function<void()>());
     record_sink_ = record_sink_lease_
         ? record_sink_lease_->claim() : nullptr;
-    // stop() delivers everything published; it gives up only once the sink
-    // has made no progress for longer than it may itself block a record.
-    // A sink without an admission bound may block for good: wait as long.
-    if (const auto bound = record_sink_ ? record_sink_->admission_bound()
-                                        : std::nullopt) {
-        drain_->set_final_flush_stall_limit(
-            std::chrono::duration_cast<std::chrono::nanoseconds>(*bound) +
-            record_drain_grace(cfg_.payload_ring_bytes, staging_.capacity()));
-    }
     try {
         record_p2p_ = std::make_unique<RecordP2PThread>(
             *drain_, record_sink_, failure_policy, cfg_.record_pool_cap_bytes,

@@ -125,17 +125,12 @@ void DrainThread::stop() {
     }
     cv_.notify_all();
     flush_done_cv_.notify_all();
-    // Staging waiters check running_ under staging_mu_, not mu_: taking it
-    // here means none can miss this wake-up between its check and its wait.
+    // A window resume's staging wait checks running_ under staging_mu_, not
+    // mu_: taking it here means it cannot miss this wake-up between its check
+    // and its wait.
     { std::lock_guard<std::mutex> lk(staging_mu_); }
     staging_cv_.notify_all();
     if (thread_.joinable()) thread_.join();
-}
-
-void DrainThread::set_final_flush_stall_limit(
-    std::optional<std::chrono::nanoseconds> limit) {
-    std::lock_guard<std::mutex> lk(mu_);
-    final_flush_stall_limit_ = limit;
 }
 
 void DrainThread::notify() {
@@ -300,10 +295,15 @@ bool DrainThread::set_window_suspended_until(
     cv_.notify_one();
     // The drain answers by the deadline unless one batch already in flight
     // (its D2H copy and sync are not deadline-bounded) holds it: allow the
-    // drain grace on top.  No answer by then is a stuck drain.
-    const auto answer_by = deadline + std::chrono::duration_cast<
+    // drain grace on top.  No answer by then is a stuck drain.  Saturating:
+    // a deadline at the clock's end waits as long.
+    const auto grace = std::chrono::duration_cast<
         std::chrono::steady_clock::duration>(
             record_drain_grace(ring_.payload_cap, staging_.capacity()));
+    const auto answer_by =
+        deadline > std::chrono::steady_clock::time_point::max() - grace
+            ? std::chrono::steady_clock::time_point::max()
+            : deadline + grace;
     const bool ready = flush_done_cv_.wait_until(lk, answer_by, [&] {
         return window_ack_generation_ >= generation || drain_failure_ || !running_;
     });
@@ -338,7 +338,7 @@ void DrainThread::process_window_request() {
         // Still suspended. This entire command runs between drain batches,
         // so no separate externally-held pause (or resume waiter) is needed.
         bool timed_out = false;
-        do_full_flush(StagingWait::kUntilDeadline, deadline, &timed_out);
+        do_full_flush(deadline, &timed_out);
         // stop() wins: the caller already reports "drain stopped", and the
         // final flush delivers what this resume left pending.
         if (!running_.load()) return;
@@ -431,7 +431,6 @@ void DrainThread::notify_staging_freed_bytes(uint64_t nbytes) {
     {
         std::lock_guard<std::mutex> lk(staging_mu_);
         staging_.advance_tail(nbytes);
-        staging_freed_total_ += nbytes;
     }
     staging_cv_.notify_one();
 }
@@ -586,9 +585,9 @@ void DrainThread::submit_cpu_direct(at::Tensor cpu_tensor, uint64_t tensor_bytes
 // ---------------------------------------------------------------------------
 // do_full_flush -- drain all pending entries.  Called by drain thread only.
 // ---------------------------------------------------------------------------
-bool DrainThread::do_full_flush(StagingWait wait,
-                                std::chrono::steady_clock::time_point deadline,
+bool DrainThread::do_full_flush(std::chrono::steady_clock::time_point deadline,
                                 bool* abandoned) {
+    const bool bounded = deadline != std::chrono::steady_clock::time_point::max();
     bool moved_data = false;
     for (;;) {
         uint64_t flush_count = 0, flush_bytes = 0;
@@ -603,15 +602,27 @@ bool DrainThread::do_full_flush(StagingWait wait,
                 flush_count++;
             }
             if (flush_count == 0) break;
+            if (!bounded) flush_state_update(flush_count, flush_bytes);
         }
-        // Wait for staging before releasing ring slots: a batch whose wait
-        // gives up stays pending.  Only this thread moves the tails and
-        // scanned_, so the batch chosen above is still the ring's prefix.
-        if (!wait_for_staging(flush_bytes, wait, deadline)) {
-            if (abandoned) *abandoned = true;
-            return moved_data;
-        }
-        {
+        if (!bounded) {
+            std::unique_lock<std::mutex> lk(staging_mu_);
+            telemetry_.wait_for_space(staging_cv_, lk,
+                [&] { return staging_.free_bytes() >= flush_bytes; });
+        } else {
+            // A window resume waits for staging before releasing ring slots,
+            // so a batch whose wait ends at the deadline or at stop() stays
+            // pending.  Only this thread moves the tails and scanned_, so the
+            // batch chosen above is still the ring's prefix.
+            {
+                std::unique_lock<std::mutex> lk(staging_mu_);
+                telemetry_.wait_for_space_until(staging_cv_, lk, deadline, [&] {
+                    return staging_.free_bytes() >= flush_bytes || !running_.load();
+                });
+                if (staging_.free_bytes() < flush_bytes) {
+                    if (abandoned) *abandoned = true;
+                    return moved_data;
+                }
+            }
             std::lock_guard<std::mutex> lk(mgmt_mu_);
             flush_state_update(flush_count, flush_bytes);
         }
@@ -660,12 +671,12 @@ void DrainThread::flush_allowed() {
                 throw std::runtime_error(
                     "step-gated drain: a record does not fit the staging ring");
             }
-        }
-        // Stopping: leave the batch to the final flush.
-        if (!wait_for_staging(flush_bytes, StagingWait::kUntilStopped)) return;
-        {
-            std::lock_guard<std::mutex> lk(mgmt_mu_);
             flush_state_update(flush_count, flush_bytes);
+        }
+        {
+            std::unique_lock<std::mutex> lk(staging_mu_);
+            telemetry_.wait_for_space(staging_cv_, lk,
+                [&] { return staging_.free_bytes() >= flush_bytes; });
         }
         enqueue_d2h(flush_bytes);
         sync_stream();
@@ -814,13 +825,11 @@ void DrainThread::loop() {
 
         if (flush_generation != 0 || pause_generation != 0) {
             bool moved_data = false;
-            bool abandoned = false;
             try {
                 // A full flush can outlast a window entirely, so the next poll
                 // must not read its counter and clock as a fresh observation.
                 if (grant_controller_) grant_controller_->note_observation_gap();
-                moved_data = do_full_flush(StagingWait::kUntilStopped,
-                    std::chrono::steady_clock::time_point::max(), &abandoned);
+                moved_data = do_full_flush();
                 if (moved_data && counts_for_fallback && !window_suspended_.load() &&
                     capacity_flush_callback_) {
                     capacity_flush_callback_();
@@ -829,8 +838,6 @@ void DrainThread::loop() {
                 record_drain_failure(std::current_exception());
                 continue;
             }
-            // Stopping: these requests are settled after the final flush.
-            if (abandoned) continue;
             {
                 std::unique_lock<std::mutex> lk(mu_);
                 if (flush_generation != 0) {
@@ -933,6 +940,7 @@ void DrainThread::loop() {
                             (unsigned long)flush_bytes, (unsigned long)pending_entries_,
                             (unsigned long)staging_.free_bytes());
 
+                    flush_state_update(flush_count, flush_bytes);
                     needs_flush = true;
                 }
             }
@@ -941,13 +949,11 @@ void DrainThread::loop() {
         if (needs_flush) {
             try {
                 if (grant_controller_) grant_controller_->note_observation_gap();
-                // Stopping: leave the batch to the final flush.
-                if (!wait_for_staging(flush_bytes, StagingWait::kUntilStopped)) {
-                    continue;
-                }
                 {
-                    std::lock_guard<std::mutex> lk(mgmt_mu_);
-                    flush_state_update(flush_count, flush_bytes);
+                    std::unique_lock<std::mutex> lk(staging_mu_);
+                    telemetry_.wait_for_space(staging_cv_, lk, [&] {
+                        return staging_.free_bytes() >= flush_bytes;
+                    });
                 }
 
                 enqueue_d2h(flush_bytes);
@@ -994,7 +1000,7 @@ void DrainThread::loop() {
     if (!failed) {
         try {
             throw_cuda_failure("cudaDeviceSynchronize", cudaDeviceSynchronize());
-            do_full_flush(StagingWait::kWhileProgressing);
+            do_full_flush();
         } catch (...) {
             record_drain_failure(std::current_exception());
         }
@@ -1013,48 +1019,6 @@ void DrainThread::mark_exited() {
     }
     flush_done_cv_.notify_all();
     pause_entry_cv_.notify_all();
-}
-
-bool DrainThread::wait_for_staging(uint64_t bytes, StagingWait mode,
-                                   std::chrono::steady_clock::time_point deadline) {
-    std::optional<std::chrono::nanoseconds> stall_limit;
-    if (mode == StagingWait::kWhileProgressing) {
-        std::lock_guard<std::mutex> lk(mu_);
-        stall_limit = final_flush_stall_limit_;
-    }
-    std::unique_lock<std::mutex> lk(staging_mu_);
-    const auto has_space = [&] { return staging_.free_bytes() >= bytes; };
-    switch (mode) {
-    case StagingWait::kUntilStopped:
-        telemetry_.wait_for_space(staging_cv_, lk,
-            [&] { return has_space() || !running_.load(); });
-        return has_space();
-    case StagingWait::kUntilDeadline:
-        telemetry_.wait_for_space_until(staging_cv_, lk, deadline,
-            [&] { return has_space() || !running_.load(); });
-        return has_space();
-    case StagingWait::kWhileProgressing:
-        if (has_space()) return true;
-        telemetry_.staging_wait.measure([&] {
-            if (!stall_limit) {
-                staging_cv_.wait(lk, has_space);
-                return;
-            }
-            uint64_t freed = staging_freed_total_;
-            while (!staging_cv_.wait_for(lk, *stall_limit, has_space)) {
-                if (staging_freed_total_ == freed) {
-                    throw std::runtime_error(
-                        "drain final flush: the consumer freed no staging for " +
-                        std::to_string(std::chrono::duration_cast<
-                            std::chrono::milliseconds>(*stall_limit).count()) +
-                        " ms; the pending records are dropped");
-                }
-                freed = staging_freed_total_;
-            }
-        });
-        return true;
-    }
-    return false;
 }
 
 // ---------------------------------------------------------------------------
