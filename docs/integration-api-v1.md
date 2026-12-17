@@ -661,7 +661,8 @@ policies.
 A window resume (`set_d2h_window_suspended(False)`) that does not finish
 within `timeout_s` because the sink is slow latches the runtime the same way
 (`"raise"`: `TimeoutError`; `"disable_capture"`: returns), and the windows
-stay suspended.
+stay suspended. After a latch, a switch requested later does nothing; one
+the drain already took still completes.
 
 One case slightly breaks this: if the drain is already waiting for pinned
 staging when a switch is requested and still has not taken it after
