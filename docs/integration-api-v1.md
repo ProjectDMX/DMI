@@ -658,22 +658,17 @@ adapter does, so such a loss also latches the runtime. Ring failures that are
 not sink refusals, such as a CUDA error in the drain, raise under both
 policies.
 
-A window resume (`set_d2h_window_suspended(False)`) whose flush does not
-finish within `timeout_s` (the stream wait counts against it), typically
-because a slow sink or record copy does not free staging in time, latches
-the runtime the same way: under `"raise"` the call raises `TimeoutError`,
-under `"disable_capture"` it returns. Either way the windows stay suspended.
-After any latch, window switches return without doing anything, so the
-drain keeps the mode it had at the latch, and every record the sink has not
-taken yet, including those the resume could not flush, is never stored
-(under `"disable_capture"` it is discarded and counted). A resume that finds
-a record reserved before or during it but not published, or a switch the
-drain cannot take within `timeout_s` plus the drain grace described below
-(for example while a batch already waits for staging), is a ring failure: it raises under both
-policies and the runtime cannot be reused. A stream wait that times out
-raises `RuntimeError` without latching or recording anything, as does a
-switch on a stopped engine. A latch does not interrupt a sink `submit` that
-is already blocked.
+A window resume (`set_d2h_window_suspended(False)`) that does not finish
+within `timeout_s` because the sink is slow latches the runtime the same way
+(`"raise"`: `TimeoutError`; `"disable_capture"`: returns), and the windows
+stay suspended.
+
+One case slightly breaks this: if the drain is already waiting for pinned
+staging when a switch is requested and still has not taken it after
+`timeout_s` plus the drain grace (below), the switch is a ring failure
+instead, raised under both policies. A sink that refuses records within its
+admission timeout avoids this; one that keeps accepting records slowly, or
+never returns from `submit`, can hit it.
 
 A slow sink reaches the forward as a stall instead: a reservation that does
 not fit waits for the drain, which waits for the sink.
