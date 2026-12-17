@@ -1528,8 +1528,9 @@ bool RingEnginePy::set_d2h_window_suspended(bool suspended, uint64_t timeout_ms)
     auto& drain = impl_->engine.drain_thread();
     drain.rethrow_drain_failure();
     drain.rethrow_record_reclaim_failure();
-    // After a capture failure the windows stay suspended; the failure itself
-    // is reported by the runtime under its failure_policy.
+    // A switch requested after a capture failure does nothing (one the drain
+    // already took still completes); the failure itself is reported by the
+    // runtime under its failure_policy.
     auto& consumer = impl_->engine.record_consumer();
     if (consumer.failed()) return true;
     if (drain.window_suspended() == suspended) return true;
