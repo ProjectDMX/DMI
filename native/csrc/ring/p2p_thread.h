@@ -161,9 +161,12 @@ private:
 // payload.  Construction fixes the consumer for the lifetime of the ring.
 class RecordP2PThread {
 public:
+    // pool_cap_bytes: idle bytes the payload pool retains
+    // (RingConfig::record_pool_cap_bytes); 0 = no pool.
     RecordP2PThread(DrainThread& drain, std::shared_ptr<RecordSink> sink,
                     RecordFailurePolicy failure_policy =
-                        RecordFailurePolicy::kRaiseAtProducer);
+                        RecordFailurePolicy::kRaiseAtProducer,
+                    uint64_t pool_cap_bytes = 0);
     ~RecordP2PThread() noexcept;
 
     RecordP2PThread(const RecordP2PThread&) = delete;
@@ -178,6 +181,9 @@ public:
 private:
     DrainThread&  drain_;
     RecordConsumer consumer_;
+    // Payload buffers, recycled by reference count (buffer_pool.h); null
+    // without a pool.  Payloads held by the sink may outlive it.
+    std::unique_ptr<BufferPool> pool_;
     std::thread   thread_;
 
     void loop();

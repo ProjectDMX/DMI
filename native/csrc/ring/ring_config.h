@@ -80,6 +80,12 @@ struct RingConfig {
     // step gets an exact-size at::empty buffer (no size-class rounding).
     uint64_t p2p_pool_cap_bytes = 256ULL * 1024 * 1024;
 
+    // Record rings: idle bytes the record payload pool retains.  0 (default)
+    // disables it: every record payload is an exact-size at::empty.  With a
+    // pool, payloads of at least 1 MiB use blocks rounded to 2 MiB, 2 MiB-
+    // aligned with huge-page advice; a failed allocation fails the record.
+    uint64_t record_pool_cap_bytes = 0;
+
     // Batch handoff: with a batch consumer (BatchQueue), packed (flattened)
     // steps hand each hook's whole tensor and a segments table to the
     // consumer once, instead of one slice per request.

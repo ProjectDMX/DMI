@@ -22,6 +22,9 @@
 // tensor -- or any view of it -- can charge the allocation it keeps alive
 // rather than the logical length (backing_of()).
 //
+// Settings (BufferPoolSettings) change the sizing, alignment and failure
+// behaviour; the defaults are the behaviour described above.
+//
 // Header-only; included only where ATen is already linked.
 
 #pragma once
@@ -32,18 +35,40 @@
 #include <cstdlib>
 #include <memory>
 #include <mutex>
+#include <new>
 #include <unordered_map>
 #include <vector>
 
+#include <sys/mman.h>
+
 namespace ring {
+
+struct BufferPoolSettings {
+    // acquire() returns an undefined tensor below this size (the caller
+    // allocates those itself).
+    uint64_t min_bytes = 1;
+    // 0: power-of-two size classes with a 64 KiB floor.  > 0: blocks are
+    // the request rounded up to a multiple of this granule.
+    uint64_t granule = 0;
+    // Block alignment: a power of two, at least sizeof(void*).
+    size_t alignment = 64;
+    // Advise transparent huge pages for new blocks (advisory; a refused
+    // advice is ignored).
+    bool huge_pages = false;
+    // A failed block allocation throws std::bad_alloc instead of returning
+    // an undefined tensor.
+    bool throw_on_failure = false;
+};
 
 class BufferPool {
 public:
     // idle_cap_bytes: maximum retained (free-list) bytes.  A returned buffer
     // that would push the free lists past it is freed instead.  0 disables
     // retention (no pooling).
-    explicit BufferPool(uint64_t idle_cap_bytes = 256ULL * 1024 * 1024)
-        : state_(std::make_shared<State>(idle_cap_bytes)) {}
+    explicit BufferPool(uint64_t idle_cap_bytes = 256ULL * 1024 * 1024,
+                        BufferPoolSettings settings = {})
+        : settings_(settings),
+          state_(std::make_shared<State>(idle_cap_bytes)) {}
 
     ~BufferPool() {
         // Free the idle blocks now; blocks still referenced by live tensors
@@ -61,14 +86,16 @@ public:
 
     // A pageable buffer of at least nbytes, wrapped as a uint8 CPU tensor of
     // exactly nbytes.  When the tensor and every view derived from it die,
-    // the block returns to the pool.  Returns an undefined tensor when
-    // allocation fails: the caller falls back to at::empty.
+    // the block returns to the pool.  Returns an undefined tensor below
+    // settings.min_bytes and when allocation fails (unless
+    // settings.throw_on_failure): the caller falls back to at::empty.
     // pooled_block_capacity(tensor) reports the block's allocated size.
     at::Tensor acquire(uint64_t nbytes) {
-        // Above 2^62 the power-of-two size class would overflow (and the
-        // byte count would not fit the tensor's int64 size): no buffer.
-        if (nbytes == 0 || nbytes > (1ULL << 62)) return at::Tensor{};
-        const uint64_t cap = size_class(nbytes);
+        // Above 2^62 the size class would overflow (and the byte count would
+        // not fit the tensor's int64 size): no buffer.
+        if (nbytes == 0 || nbytes < settings_.min_bytes || nbytes > (1ULL << 62))
+            return at::Tensor{};
+        const uint64_t cap = capacity(nbytes);
 
         void* ptr = nullptr;
         {
@@ -81,8 +108,11 @@ public:
             }
         }
         if (!ptr) {
-            ptr = aligned_alloc_bytes(cap);
-            if (!ptr) return at::Tensor{};
+            ptr = allocate_block(cap);
+            if (!ptr) {
+                if (settings_.throw_on_failure) throw std::bad_alloc();
+                return at::Tensor{};
+            }
         }
 
         // Exactly one owner of the block at every point, so a throw anywhere
@@ -110,8 +140,15 @@ public:
             .make_tensor();
     }
 
-    // Size class acquire() allocates for nbytes (diagnostic and tests).
+    // Size class acquire() allocates for nbytes with the default settings
+    // (diagnostic and tests).
     static uint64_t capacity_for(uint64_t nbytes) { return size_class(nbytes); }
+
+    // Block size acquire() allocates for nbytes with this pool's settings.
+    uint64_t capacity(uint64_t nbytes) const {
+        if (settings_.granule == 0) return size_class(nbytes);
+        return (nbytes + settings_.granule - 1) / settings_.granule * settings_.granule;
+    }
 
     // Idle bytes currently retained (diagnostic).
     uint64_t idle_bytes() const {
@@ -157,16 +194,16 @@ private:
         return c;
     }
 
-    static void* aligned_alloc_bytes(uint64_t cap) {
-        // cap is a power of two >= kMinClass: a valid alignment multiple.
+    void* allocate_block(uint64_t cap) const {
         void* p = nullptr;
-        if (posix_memalign(&p, kAlign, cap) != 0) return nullptr;
+        if (posix_memalign(&p, settings_.alignment, cap) != 0) return nullptr;
+        if (settings_.huge_pages) madvise(p, cap, MADV_HUGEPAGE);
         return p;
     }
 
     static constexpr uint64_t kMinClass = 64ULL * 1024;  // 64 KiB floor
-    static constexpr size_t   kAlign    = 64;
 
+    const BufferPoolSettings settings_;
     std::shared_ptr<State> state_;
 };
 

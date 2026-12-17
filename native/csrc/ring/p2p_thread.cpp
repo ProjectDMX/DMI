@@ -543,10 +543,31 @@ void P2PThread::do_post_processing(at::Tensor& tensor, const DrainTask& first_ta
 // ---------------------------------------------------------------------------
 // RecordP2PThread -- fixed schema-driven consumer path.
 // ---------------------------------------------------------------------------
+// Record payload pool settings.  A fresh allocation per record maps new
+// pages, and their first-touch faults cap the pinned-to-pageable copy (about
+// 2 GiB/s for 128 MiB records); recycled blocks are already faulted in.
+// Payloads under 1 MiB keep at::empty (the heap serves them); blocks are
+// rounded to 2 MiB, 2 MiB-aligned with huge-page advice, and a failed
+// allocation fails the record.
+static BufferPoolSettings record_pool_settings() {
+    BufferPoolSettings s;
+    s.min_bytes = 1ULL << 20;
+    s.granule = 2ULL << 20;
+    s.alignment = 2ULL << 20;
+    s.huge_pages = true;
+    s.throw_on_failure = true;
+    return s;
+}
+
 RecordP2PThread::RecordP2PThread(
     DrainThread& drain, std::shared_ptr<RecordSink> sink,
-    RecordFailurePolicy failure_policy)
-    : drain_(drain), consumer_(std::move(sink), failure_policy) {}
+    RecordFailurePolicy failure_policy, uint64_t pool_cap_bytes)
+    : drain_(drain), consumer_(std::move(sink), failure_policy),
+      // pool_cap_bytes == 0: no pool, an exact-size at::empty per record.
+      pool_(pool_cap_bytes > 0
+                ? std::make_unique<BufferPool>(pool_cap_bytes,
+                                               record_pool_settings())
+                : nullptr) {}
 
 RecordP2PThread::~RecordP2PThread() noexcept {
     stop();
@@ -601,9 +622,12 @@ void RecordP2PThread::process(std::vector<DrainTask>& tasks) {
                     }
                 }
             } else {
-                payload = at::empty(
-                    {static_cast<int64_t>(task.tensor_total_bytes)},
-                    at::TensorOptions().dtype(at::kByte).device(at::kCPU));
+                if (pool_) payload = pool_->acquire(task.tensor_total_bytes);
+                if (!payload.defined()) {
+                    payload = at::empty(
+                        {static_cast<int64_t>(task.tensor_total_bytes)},
+                        at::TensorOptions().dtype(at::kByte).device(at::kCPU));
+                }
                 uint8_t* dst = payload.data_ptr<uint8_t>();
                 if (task.data_len1 > 0) {
                     std::memcpy(dst, task.data_ptr1, task.data_len1);

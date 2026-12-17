@@ -45,6 +45,8 @@ struct RingConfig {
     // Idle bytes the P2P thread's pageable buffer pool retains (0 = no pool:
     // exact-size buffers, no size-class rounding).
     uint64_t p2p_pool_cap_bytes         = 256ULL * 1024 * 1024;
+    // Idle bytes the record path's payload pool retains (0 = no pool).
+    uint64_t record_pool_cap_bytes      = 0;
     // Batch handoff for packed steps: with a batch consumer (BatchQueue),
     // each hook's whole tensor and a segments table are handed over once.
     bool     batch_submit               = false;

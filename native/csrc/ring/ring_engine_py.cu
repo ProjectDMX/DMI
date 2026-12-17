@@ -433,6 +433,7 @@ static ring::RingConfig convert(const RingConfig& c) {
     r.drain_flush.timeout_us      = c.drain_flush_timeout_us;
     r.clone_slices                = c.clone_slices;
     r.p2p_pool_cap_bytes          = c.p2p_pool_cap_bytes;
+    r.record_pool_cap_bytes       = c.record_pool_cap_bytes;
     r.batch_submit                = c.batch_submit;
     r.insert_queue_max_bytes      = c.insert_queue_max_bytes;
     r.insert_queue_max_items      = c.insert_queue_max_items;

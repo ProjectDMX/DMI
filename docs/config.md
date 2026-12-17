@@ -85,6 +85,7 @@ full or at `stop()` time.
 | `clone_slices` | `bool` | false | Clone per-request slices before submitting to the host engine. When true (and batch > 1), each slice is an independent tensor so the full assembled tensor can be freed immediately. When false, slices are views that keep the full tensor alive until consumed. |
 | `insert_queue_max_bytes` | `uint64_t` | 4 GiB | ClickHouse insert queue byte limit. The p2p thread blocks when the queue is full. |
 | `insert_queue_max_items` | `uint64_t` | 65536 | ClickHouse insert queue item-count limit. |
+| `record_pool_cap_bytes` | `uint64_t` | 0 | Record rings: idle bytes the record payload pool retains. `0` disables the pool: every record payload is an exact-size allocation. With a pool, payloads of at least 1 MiB use recycled blocks rounded up to 2 MiB, 2 MiB-aligned with transparent huge-page advice, so the staging-to-pageable copy does not fault in fresh pages; a payload keeps its block until the sink drops it, and a failed block allocation fails that record. Smaller payloads are allocated exactly. |
 
 ## Constants (not configurable)
 

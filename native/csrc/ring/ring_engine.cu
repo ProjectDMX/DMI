@@ -93,7 +93,7 @@ RingEngine::RingEngine(const RingConfig& cfg,
         ? record_sink_lease_->claim() : nullptr;
     try {
         record_p2p_ = std::make_unique<RecordP2PThread>(
-            *drain_, record_sink_, failure_policy);
+            *drain_, record_sink_, failure_policy, cfg_.record_pool_cap_bytes);
     } catch (...) {
         release_record_sink();
         throw;
