@@ -7,6 +7,7 @@
 #include "p2p_thread.h"
 #include "record_sink.h"
 #include "tensor_meta.h"
+#include "d2h_window_subsystem.h"
 
 #include <atomic>
 #include <chrono>
@@ -55,6 +56,20 @@ public:
     bool drain_to_sink_and_wait_until(
         std::optional<std::chrono::steady_clock::time_point> deadline);
 
+    bool recurring_d2h_windows_enabled() const noexcept {
+        return static_cast<bool>(recurring_d2h_windows_);
+    }
+    D2HWindowProgressKind d2h_window_progress_kind() const noexcept {
+        return cfg_.recurring_d2h_windows.progress;
+    }
+    bool define_d2h_window_pattern(
+        uint64_t period,
+        std::vector<D2HWindowOffset> windows,
+        std::optional<uint64_t> initial_counter,
+        cudaStream_t framework_stream);
+    D2HWindowProgressState d2h_window_progress_state() const;
+    D2HWindowRuntimeSnapshot d2h_window_runtime_snapshot() const noexcept;
+
     uint64_t  payload_cap() const { return cfg_.payload_ring_bytes; }
     bool      drain_step_gated() const { return cfg_.drain_step_gated; }
     uint64_t  staging_cap() const { return staging_.capacity(); }
@@ -64,6 +79,7 @@ private:
     RingConfig      cfg_;
     AllocatedRing   ring_;
     PinnedStaging   staging_;
+    std::unique_ptr<RecurringD2HWindowSubsystem> recurring_d2h_windows_;
     std::unique_ptr<DrainThread>  drain_;
     std::unique_ptr<P2PThread>    p2p_;
     std::shared_ptr<RecordSinkLease> record_sink_lease_;

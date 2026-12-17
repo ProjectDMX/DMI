@@ -158,6 +158,14 @@ try:
     ) -> None:
         return None
 
+    @torch.library.register_fake("ring::advance_boundary")
+    def _advance_boundary_fake(
+        ring_payload: torch.Tensor,
+        device_packed_progress: torch.Tensor,
+        cpu_visible_packed_progress: torch.Tensor,
+    ) -> None:
+        return None
+
     del _ne
 except Exception:
     pass
@@ -236,6 +244,30 @@ class RingTransport:
         # the min is computed once per transport and every HookPoint reuses
         # it instead of answering the same pybind pair per active hook.
         self._effective_cap: Optional[int] = None
+        self._d2h_window_marker = None
+        self._d2h_window_pattern_defined = False
+        self._d2h_window_device_progress: Optional[torch.Tensor] = None
+        self._d2h_window_cpu_visible_progress: Optional[torch.Tensor] = None
+        window_enabled = getattr(
+            ring_engine, "_recurring_d2h_windows_enabled", None
+        )
+        if window_enabled is not None and bool(window_enabled()):
+            marker_registry = {
+                0: torch.ops.ring.advance_boundary.default,
+            }
+            marker_kind = int(ring_engine._d2h_window_progress_kind())
+            try:
+                self._d2h_window_marker = marker_registry[marker_kind]
+            except KeyError as exc:
+                raise RuntimeError(
+                    f"unsupported D2H window progress kind: {marker_kind}"
+                ) from exc
+            self._d2h_window_device_progress = (
+                ring_engine._d2h_window_device_progress_tensor()
+            )
+            self._d2h_window_cpu_visible_progress = (
+                ring_engine._d2h_window_cpu_visible_progress_tensor()
+            )
 
         # Current step context -- set before each forward pass
         self._current_model_id: Optional[str] = None
@@ -633,6 +665,41 @@ class RingTransport:
 
         return _load_extension()._compile_record_layout(
             self._compiled_record_schema, layout, varying, payload,
+        )
+
+    def define_d2h_window_pattern(
+        self,
+        *,
+        period: int,
+        windows: Any,
+        initial_counter: Optional[int] = None,
+    ) -> bool:
+        """Return whether a recurring-window pattern was accepted."""
+
+        if self._d2h_window_marker is None:
+            raise RuntimeError("recurring D2H windows are not enabled")
+        accepted = bool(
+            self._ring_engine.define_d2h_window_pattern(
+                int(period), tuple(windows), initial_counter
+            )
+        )
+        if accepted:
+            self._d2h_window_pattern_defined = True
+        return accepted
+
+    def advance_boundary(self) -> None:
+        """Publish one ordered framework boundary."""
+
+        if self._d2h_window_marker is None:
+            raise RuntimeError("recurring D2H windows are not enabled")
+        if not self._d2h_window_pattern_defined:
+            raise RuntimeError("a D2H window pattern has not been defined")
+        assert self._d2h_window_device_progress is not None
+        assert self._d2h_window_cpu_visible_progress is not None
+        self._d2h_window_marker(
+            self._ring_payload,
+            self._d2h_window_device_progress,
+            self._d2h_window_cpu_visible_progress,
         )
 
     def reserve_and_submit_records(

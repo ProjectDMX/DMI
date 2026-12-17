@@ -16,6 +16,7 @@
 #include <string>
 #include <vector>
 
+#include "d2h_window_marker.h"
 #include "mask_shard_ranges.h"
 #include "producer.cuh"
 #include "ring_engine_py.h"
@@ -122,6 +123,13 @@ void RingEnginePy::note_capture_anomaly() { ++g_engine.anomalies; }
 void ring::launch_mask_shard_segment_ranges(
     const bool*, int64_t, int64_t, int64_t, const ShardSelection&, int64_t*,
     int64_t*, int64_t*, cudaStream_t) {
+    ++g_engine.anomalies;
+}
+
+// The window boundary op launches directly too; this harness never drives it.
+void ring::launch_d2h_window_boundary(
+    D2HWindowPackedProgressLayout::Word*, D2HWindowPackedProgressLayout::Word*,
+    cudaStream_t) {
     ++g_engine.anomalies;
 }
 

@@ -9,6 +9,7 @@
 #include <cstdint>
 #include <functional>
 #include <memory>
+#include <optional>
 #include <string>
 #include <utility>
 #include <vector>
@@ -17,6 +18,8 @@
 #include "ring/tensor_meta.h"   // TensorMeta, TensorMetaFifo
 #include "ring/record_descriptor.h"
 #include "ring/record_failure_policy.h"
+#include "ring/d2h_window_config.h"
+#include "ring/d2h_window_mode.h"
 
 // Forward-declare ATen and the generic sink so this plain interface does not
 // expose their implementation headers.
@@ -62,6 +65,7 @@ struct RingConfig {
     // timeout) or "step_gated" (record rings only: flush what
     // allow_flush_step() grants; see ring::RingConfig::drain_step_gated).
     std::string drain_policy            = "autonomous";
+    ring::RecurringD2HWindowConfig recurring_d2h_windows;
 };
 
 // How a record ring treats a sink that refuses or stalls.  Fixed for the
@@ -543,6 +547,15 @@ public:
     // query whether a graph's applied version is current.
     void _test_force_apply_error(int code);
     bool _test_applied_current(uint64_t graph) const;
+    bool define_d2h_window_pattern(
+        uint64_t period,
+        std::vector<ring::D2HWindowOffset> windows,
+        std::optional<uint64_t> initial_counter = std::nullopt);
+    bool recurring_d2h_windows_enabled() const;
+    at::Tensor d2h_window_device_progress_tensor() const;
+    at::Tensor d2h_window_cpu_visible_progress_tensor() const;
+    uint8_t d2h_window_progress_kind() const;
+    ring::D2HWindowRuntimeSnapshot d2h_window_runtime_snapshot() const;
 
 private:
     struct Impl;
