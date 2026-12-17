@@ -1975,7 +1975,7 @@ static void test_suspended_capacity_flush_does_not_count() {
 }
 
 static void test_stop_ends_a_resume_waiting_for_staging() {
-    banner("stop() ends a resume blocked on staging, and the wait is counted");
+    banner("stop() ends a resume blocked on staging; the final flush delivers its backlog");
     auto cfg = make_config(128);
     cfg.pinned_staging_bytes = 64;  // one record fills staging, not the ring
     cfg.recurring_d2h_windows.fallback_entry_threshold = 0;  // never batch
@@ -2001,12 +2001,13 @@ static void test_stop_ends_a_resume_waiting_for_staging() {
     const uint64_t waits_before = h.drain->telemetry().staging_wait.snapshot().calls;
 
     const auto started = std::chrono::steady_clock::now();
-    auto resume = std::async(std::launch::async, [&] {
+    auto resume = std::async(std::launch::async, [&]() -> std::string {
         try {
-            return h.drain->set_window_suspended_until(false, 2,
+            h.drain->set_window_suspended_until(false, 2,
                 std::chrono::steady_clock::now() + std::chrono::seconds(30));
-        } catch (const std::runtime_error&) {
-            return false;
+            return "returned";
+        } catch (const std::runtime_error& error) {
+            return error.what();
         }
     });
     std::this_thread::sleep_for(std::chrono::milliseconds(200));
@@ -2015,12 +2016,201 @@ static void test_stop_ends_a_resume_waiting_for_staging() {
     // staging bytes; run it aside and release them once the resume is back.
     auto stopping = std::async(std::launch::async, [&] { h.drain->stop(); });
     EXPECT(resume.wait_for(std::chrono::seconds(5)) == std::future_status::ready);
-    EXPECT(!resume.get());
+    // stop() wins over the resume deadline: a ring error for the caller.
+    EXPECT(resume.get().find("drain stopped") != std::string::npos);
     EXPECT(std::chrono::steady_clock::now() - started < std::chrono::seconds(10));
     EXPECT(h.drain->window_suspended());
     EXPECT(h.drain->telemetry().staging_wait.snapshot().calls > waits_before);
     for (const auto& task : held) h.release(task);
+    EXPECT(stopping.wait_for(std::chrono::seconds(10)) == std::future_status::ready);
     stopping.get();
+    // No drain failure: the final flush delivered the record the resume left.
+    bool failed = false;
+    try { h.drain->rethrow_drain_failure(); }
+    catch (const std::runtime_error&) { failed = true; }
+    EXPECT(!failed);
+    std::vector<ring::DrainTask> rest;
+    h.drain->pop_tasks(h.drain->wait_for_tasks(), rest);
+    EXPECT(rest.size() == 1);
+    for (const auto& task : rest) h.release(task);
+    CUDA_CHECK(cudaFree(device));
+}
+
+enum class StopFlushPath { kForced, kAutonomous, kStepGated };
+
+// Ring of 256 bytes, staging of 64: the first record is flushed and its task
+// held (a stalled consumer), the second waits for staging on `path`.
+static void stop_during_a_staging_wait(StopFlushPath path, bool consumer_progresses) {
+    const char* names[] = {"forced", "autonomous", "step-gated"};
+    std::string title = std::string("stop() during the ") +
+        names[static_cast<int>(path)] + " flush's staging wait: " +
+        (consumer_progresses ? "a slow consumer gets everything"
+                             : "a stalled consumer fails the drain, stop returns");
+    banner(title.c_str());
+    auto cfg = make_config(256);
+    cfg.pinned_staging_bytes = 64;
+    if (path == StopFlushPath::kAutonomous) cfg.drain_flush.entry_threshold = 1;
+    if (path == StopFlushPath::kStepGated) cfg.drain_step_gated = true;
+    DrainHarness h(cfg);
+    h.drain->set_final_flush_stall_limit(consumer_progresses
+        ? std::chrono::nanoseconds(std::chrono::seconds(5))
+        : std::chrono::nanoseconds(std::chrono::milliseconds(100)));
+    const auto first = pattern(64, 11);
+    const auto second = pattern(64, 13);
+    auto* device_first = upload(first, h.stream);
+    auto* device_second = upload(second, h.stream);
+    h.drain->reserve(64, 1);
+    ring::launch_producer_static(h.allocated.state(), device_first, 64, 0, h.stream);
+    CUDA_CHECK(cudaStreamSynchronize(h.stream));
+    h.drain->force_flush_and_wait();
+    std::vector<ring::DrainTask> held;
+    h.drain->pop_tasks(h.drain->wait_for_tasks(), held);
+    h.drain->reserve(64, 1);
+    ring::launch_producer_static(h.allocated.state(), device_second, 64, 0, h.stream);
+    CUDA_CHECK(cudaStreamSynchronize(h.stream));
+
+    std::future<void> forced;
+    if (path == StopFlushPath::kForced) {
+        forced = std::async(std::launch::async, [&] { h.drain->force_flush_and_wait(); });
+    } else if (path == StopFlushPath::kAutonomous) {
+        h.drain->notify();
+    } else {
+        h.drain->allow_flush_step(2, h.stream);
+    }
+    std::this_thread::sleep_for(std::chrono::milliseconds(200));
+    const auto errors_before = h.drain->telemetry().staging_wait.snapshot().errors;
+    auto stopping = std::async(std::launch::async, [&] { h.drain->stop(); });
+    if (consumer_progresses) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(300));
+        for (const auto& task : held) h.release(task);
+        held.clear();
+    }
+    EXPECT(stopping.wait_for(std::chrono::seconds(10)) == std::future_status::ready);
+    stopping.get();
+    if (forced.valid()) {
+        // A flush requested before the exit is settled by the final flush.
+        EXPECT(forced.wait_for(std::chrono::seconds(5)) == std::future_status::ready);
+        forced.get();
+    }
+    std::string failure;
+    try { h.drain->rethrow_drain_failure(); }
+    catch (const std::runtime_error& error) { failure = error.what(); }
+    if (consumer_progresses) {
+        EXPECT(failure.empty());
+        std::vector<ring::DrainTask> rest;
+        h.drain->pop_tasks(h.drain->wait_for_tasks(), rest);
+        EXPECT(rest.size() == 1);
+        if (rest.size() == 1) {
+            EXPECT(std::memcmp(rest[0].data_ptr1, second.data(), rest[0].data_len1) == 0);
+        }
+        for (const auto& task : rest) h.release(task);
+    } else {
+        EXPECT(failure.find("freed no staging") != std::string::npos);
+        EXPECT(h.drain->telemetry().staging_wait.snapshot().errors > errors_before);
+    }
+    for (const auto& task : held) h.release(task);
+    CUDA_CHECK(cudaFree(device_first));
+    CUDA_CHECK(cudaFree(device_second));
+}
+
+static void test_stop_during_staging_waits() {
+    for (auto path : {StopFlushPath::kForced, StopFlushPath::kAutonomous,
+                      StopFlushPath::kStepGated}) {
+        stop_during_a_staging_wait(path, true);
+        stop_during_a_staging_wait(path, false);
+    }
+}
+
+static void test_final_flush_larger_than_staging_delivers_everything() {
+    banner("final flush larger than free staging delivers every record in order");
+    auto cfg = make_config(256);
+    cfg.pinned_staging_bytes = 64;
+    DrainHarness h(cfg);
+    std::vector<std::vector<uint8_t>> sources;
+    std::vector<uint8_t*> devices;
+    for (uint8_t seed = 21; seed < 24; ++seed) {
+        sources.push_back(pattern(64, seed));
+        devices.push_back(upload(sources.back(), h.stream));
+        h.drain->reserve(64, 1);
+        ring::launch_producer_static(h.allocated.state(), devices.back(), 64, 0, h.stream);
+    }
+    CUDA_CHECK(cudaStreamSynchronize(h.stream));
+    std::vector<std::vector<uint8_t>> received;
+    auto consumer = std::async(std::launch::async, [&] {
+        while (received.size() < sources.size()) {
+            std::vector<ring::DrainTask> tasks;
+            h.drain->pop_tasks(h.drain->wait_for_tasks(), tasks);
+            for (const auto& task : tasks) {
+                received.emplace_back(task.data_ptr1, task.data_ptr1 + task.data_len1);
+                h.release(task);
+            }
+        }
+    });
+    h.drain->stop();  // the whole backlog goes through the final flush
+    EXPECT(consumer.wait_for(std::chrono::seconds(10)) == std::future_status::ready);
+    EXPECT(received == sources);
+    bool failed = false;
+    try { h.drain->rethrow_drain_failure(); }
+    catch (const std::runtime_error&) { failed = true; }
+    EXPECT(!failed);
+    for (auto* device : devices) CUDA_CHECK(cudaFree(device));
+}
+
+static void test_requests_after_stop_raise() {
+    banner("flush and pause requests after stop() raise \"drain stopped\"");
+    DrainHarness h(make_config(4096));
+    h.drain->stop();
+    auto raises = [](auto call) {
+        try { call(); }
+        catch (const std::runtime_error& error) {
+            return std::string(error.what()).find("drain stopped") != std::string::npos;
+        }
+        return false;
+    };
+    EXPECT(raises([&] { h.drain->force_flush_and_wait(); }));
+    EXPECT(raises([&] {
+        h.drain->force_flush_and_wait_until(
+            std::chrono::steady_clock::now() + std::chrono::seconds(1));
+    }));
+    EXPECT(raises([&] { h.drain->pause_after_flush_and_wait(); }));
+}
+
+static void test_pause_racing_stop_raises() {
+    banner("a pause racing stop() raises \"drain stopped\" once the final flush ran");
+    auto cfg = make_config(256);
+    cfg.pinned_staging_bytes = 64;
+    DrainHarness h(cfg);
+    auto* device = upload(pattern(64, 31), h.stream);
+    h.drain->reserve(64, 1);
+    ring::launch_producer_static(h.allocated.state(), device, 64, 0, h.stream);
+    CUDA_CHECK(cudaStreamSynchronize(h.stream));
+    h.drain->force_flush_and_wait();
+    std::vector<ring::DrainTask> held;
+    h.drain->pop_tasks(h.drain->wait_for_tasks(), held);
+    h.drain->reserve(64, 1);
+    ring::launch_producer_static(h.allocated.state(), device, 64, 0, h.stream);
+    CUDA_CHECK(cudaStreamSynchronize(h.stream));
+    auto pause = std::async(std::launch::async, [&]() -> std::string {
+        try {
+            h.drain->pause_after_flush_and_wait();
+            return "token";
+        } catch (const std::runtime_error& error) {
+            return error.what();
+        }
+    });
+    std::this_thread::sleep_for(std::chrono::milliseconds(200));
+    EXPECT(pause.wait_for(std::chrono::seconds(0)) == std::future_status::timeout);
+    auto stopping = std::async(std::launch::async, [&] { h.drain->stop(); });
+    std::this_thread::sleep_for(std::chrono::milliseconds(100));
+    for (const auto& task : held) h.release(task);
+    EXPECT(stopping.wait_for(std::chrono::seconds(10)) == std::future_status::ready);
+    stopping.get();
+    EXPECT(pause.wait_for(std::chrono::seconds(5)) == std::future_status::ready);
+    EXPECT(pause.get().find("drain stopped") != std::string::npos);
+    std::vector<ring::DrainTask> rest;
+    h.drain->pop_tasks(h.drain->wait_for_tasks(), rest);
+    EXPECT(rest.size() == 1);
+    for (const auto& task : rest) h.release(task);
     CUDA_CHECK(cudaFree(device));
 }
 
@@ -2113,6 +2303,10 @@ int main() {
     test_suspended_capacity_flush_does_not_count();
     test_window_switch_timeout_under_staging_pressure();
     test_record_engine_refuses_windows_with_step_gated_drain();
+    test_stop_during_staging_waits();
+    test_final_flush_larger_than_staging_delivers_everything();
+    test_requests_after_stop_raise();
+    test_pause_racing_stop_raises();
     test_stop_ends_a_resume_waiting_for_staging();
     test_window_fallback_default_and_zero_bytes(false);
     test_window_fallback_default_and_zero_bytes(true);

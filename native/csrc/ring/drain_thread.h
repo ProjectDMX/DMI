@@ -27,6 +27,7 @@
 #include <exception>
 #include <functional>
 #include <mutex>
+#include <optional>
 #include <string>
 #include <thread>
 #include <vector>
@@ -56,7 +57,16 @@ public:
     DrainThread& operator=(const DrainThread&) = delete;
 
     void start();
+    // Stop the loop; the drain then flushes everything already published
+    // (the final flush) before the thread exits.  Requests that arrive after
+    // the exit raise "drain stopped".
     void stop();
+
+    // How long the final flush may wait for staging without any progress
+    // before it gives up and records a drain failure.  Unset (the default):
+    // it waits as long as the consumer needs.
+    void set_final_flush_stall_limit(
+        std::optional<std::chrono::nanoseconds> limit);
 
     void notify();
 
@@ -204,6 +214,12 @@ private:
     std::chrono::steady_clock::time_point window_request_deadline_{};
     std::atomic<bool> window_suspended_{false};
     bool window_switch_timed_out_{false};   // guarded by mu_; last resume
+    // The loop and its final flush are over (or the loop gave up after a
+    // drain failure); requests can no longer be served.
+    bool exited_{false};                     // guarded by mu_
+    // Pause requests the loop could not honour before it exited.
+    uint64_t pause_failed_generation_{0};    // guarded by mu_
+    std::optional<std::chrono::nanoseconds> final_flush_stall_limit_; // guarded by mu_
 
     // Step-gated drain grants (producing thread -> drain thread), guarded by
     // mu_.  allowed_records_ is the drain thread's own running total of
@@ -226,16 +242,33 @@ private:
 
     std::mutex              staging_mu_;
     std::condition_variable staging_cv_;
+    uint64_t                staging_freed_total_{0};  // guarded by staging_mu_
+
+    // How a flush waits for staging space.  Every flush waits before it
+    // releases ring slots, so a wait that gives up leaves the batch pending.
+    enum class StagingWait {
+        kUntilStopped,     // in-loop: give up when the drain is stopping
+        kUntilDeadline,    // window resume: give up at the deadline or stop
+        kWhileProgressing, // final flush: wait while the consumer frees staging
+    };
+    // True when `bytes` of staging are free.  kWhileProgressing throws once
+    // the consumer frees nothing for the final-flush stall limit.
+    bool wait_for_staging(uint64_t bytes, StagingWait mode,
+                          std::chrono::steady_clock::time_point deadline =
+                              std::chrono::steady_clock::time_point::max());
+    // After the final flush: requests made before the exit are settled.
+    void mark_exited();
 
     void loop();
 
     // Drain all pending entries -- called by the drain thread for an
     // outstanding flush generation.  Flushes repeatedly until empty.
-    // With a deadline, a batch whose staging wait passes it stays pending,
-    // *timed_out is set and the flush returns.
-    bool do_full_flush(std::chrono::steady_clock::time_point deadline =
-                          std::chrono::steady_clock::time_point::max(),
-                       bool* timed_out = nullptr);
+    // When the staging wait gives up, the batch stays pending, *abandoned
+    // is set and the flush returns.
+    bool do_full_flush(StagingWait wait,
+                       std::chrono::steady_clock::time_point deadline =
+                           std::chrono::steady_clock::time_point::max(),
+                       bool* abandoned = nullptr);
     bool do_window_decision();
     void process_window_request();
 

@@ -3,8 +3,8 @@
 Producers write through the ring; a SliceQueue, a BatchQueue or a Python
 callable receives the result.  Checks the batch handoff's segments table,
 capture leases and timestamps, the delivery barrier through the consumer,
-consumer-failure accounting, the nonblocking flush hint, and the
-MonitoringEngine consumer wiring.
+consumer-failure accounting, the nonblocking flush hint, barriers on a
+stopped ring, and the MonitoringEngine consumer wiring.
 
 Needs CUDA and the full native backend.  Memory use is a few MiB.
 """
@@ -232,6 +232,17 @@ def test_request_flush_expedites_reserved_tasks():
         assert _wait_for(lambda: len(delivered) == 6)
     finally:
         rig.close()
+
+
+def test_barriers_on_a_stopped_ring_raise():
+    rig = Rig(lambda *args: None)
+    rig.rt.deactivate()
+    rig.engine.stop()
+    for barrier in (lambda: rig.engine.drain_to_sink_and_wait(0),
+                    lambda: rig.engine.drain_to_sink_and_wait(100),
+                    rig.engine.flush_and_wait):
+        with pytest.raises(RuntimeError, match="drain stopped"):
+            barrier()
 
 
 def test_monitoring_engine_delivers_to_a_ring_consumer_and_warns_without_one():
