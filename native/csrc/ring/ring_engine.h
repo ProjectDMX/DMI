@@ -8,6 +8,7 @@
 #include "record_sink.h"
 #include "tensor_meta.h"
 
+#include <atomic>
 #include <chrono>
 #include <memory>
 #include <optional>
@@ -69,6 +70,10 @@ private:
     std::shared_ptr<RecordSink> record_sink_;
     std::unique_ptr<RecordP2PThread> record_p2p_;
     bool record_sink_released_{false};
+    // Set once this engine printed its producer_large_blocks setting.
+    std::atomic<bool> producer_large_blocks_printed_{false};
+
+    void init_producer_large_blocks();
 
     void release_record_sink() noexcept;
 };

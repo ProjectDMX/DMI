@@ -32,6 +32,8 @@ namespace ring_py {
 struct RingConfig {
     uint32_t task_ring_entries          = 1024;
     uint64_t payload_ring_bytes         = 256ULL * 1024 * 1024;
+    // Block count for producer copies above 32 MiB (0 = not set).
+    uint32_t producer_large_blocks      = 0;
     uint64_t pinned_staging_bytes       = 0;
     uint64_t drain_poll_timeout_us      = 100;
     // Drain flush thresholds

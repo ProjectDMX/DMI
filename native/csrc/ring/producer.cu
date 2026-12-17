@@ -29,6 +29,7 @@
 // pattern; the only differences are the byte count and the kernel
 // setup (none / scalar read / K-vector + prefix sum).
 
+#include <cstdio>
 #include "producer.cuh"
 #include "payload_ring.cuh"
 #include "task_ring.cuh"
@@ -1293,6 +1294,20 @@ __global__ void producer_fused_kernel(
 // Host launchers
 // ---------------------------------------------------------------------------
 
+// The engine's producer_large_blocks setting (RingConfig, else
+// DMI_PRODUCER_LARGE_BLOCKS; 0 = unset) for a copy of up to nbytes, printed
+// once per engine at its first copy above PRODUCER_LARGE_COPY_BYTES.
+static uint32_t large_copy_blocks(const RingState& ring, uint64_t nbytes) {
+    if (nbytes > PRODUCER_LARGE_COPY_BYTES && ring.producer_large_blocks_printed &&
+        !ring.producer_large_blocks_printed->exchange(true)) {
+        if (ring.producer_large_blocks > 0)
+            std::fprintf(stderr, "DMI_EFFECTIVE_PRODUCER_LARGE_BLOCKS=%u\n", ring.producer_large_blocks);
+        else
+            std::fprintf(stderr, "DMI_EFFECTIVE_PRODUCER_LARGE_BLOCKS=unset (proportional grid)\n");
+    }
+    return ring.producer_large_blocks;
+}
+
 void launch_producer_static(
     const RingState& ring,
     const uint8_t*   d_src,
@@ -1300,7 +1315,8 @@ void launch_producer_static(
     uint32_t         hook_type,
     cudaStream_t     stream)
 {
-    const uint32_t n_blocks = producer_grid_blocks(nbytes);
+    const uint32_t n_blocks =
+        producer_large_grid_blocks(nbytes, large_copy_blocks(ring, nbytes));
     producer_static_kernel<<<n_blocks, PRODUCER_BLOCK_DIM, 0, stream>>>(
         ring, d_src, nbytes, hook_type);
 }
@@ -1314,7 +1330,8 @@ void launch_producer_prefix(
     uint32_t         hook_type,
     cudaStream_t     stream)
 {
-    const uint32_t n_blocks = producer_grid_blocks(nbytes_upper);
+    const uint32_t n_blocks = producer_large_grid_blocks(
+        nbytes_upper, large_copy_blocks(ring, nbytes_upper));
     producer_prefix_kernel<<<n_blocks, PRODUCER_BLOCK_DIM, 0, stream>>>(
         ring, d_src, nbytes_upper, row_count_dev_ptr, row_bytes, hook_type);
 }
@@ -1329,7 +1346,8 @@ void launch_producer_chunked(
     cudaStream_t     stream)
 {
     // A multiple of K (clean block-to-chunk partition) within the cap.
-    const uint32_t n_blocks = producer_chunked_grid_blocks(nbytes_upper, K);
+    const uint32_t n_blocks = producer_large_chunked_grid_blocks(
+        nbytes_upper, K, large_copy_blocks(ring, nbytes_upper));
     producer_chunked_kernel<<<n_blocks, PRODUCER_BLOCK_DIM, 0, stream>>>(
         ring, d_src, nbytes_upper, chunk_bytes_dev_ptr, K, hook_type);
 }
@@ -1507,7 +1525,8 @@ void launch_record_producer_static(
     const int32_t*   emit_gate,
     int32_t          emit_value,
     cudaStream_t     stream) {
-    const uint32_t blocks = producer_grid_blocks(nbytes);
+    const uint32_t blocks =
+        producer_large_grid_blocks(nbytes, large_copy_blocks(ring, nbytes));
     record_producer_static_kernel<<<blocks, PRODUCER_BLOCK_DIM, 0, stream>>>(
         ring, d_src, nbytes, emit_gate, emit_value);
 }
@@ -1525,7 +1544,8 @@ void launch_record_producer_prefix(
         throw std::invalid_argument(
             "record prefix producer requires positive row bytes");
     }
-    const uint32_t blocks = producer_grid_blocks(nbytes_upper);
+    const uint32_t blocks = producer_large_grid_blocks(
+        nbytes_upper, large_copy_blocks(ring, nbytes_upper));
     record_producer_prefix_kernel<<<blocks, PRODUCER_BLOCK_DIM, 0, stream>>>(
         ring, d_src, nbytes_upper, row_count_dev_ptr, row_bytes,
         emit_gate, emit_value);
@@ -1545,8 +1565,8 @@ void launch_record_producer_chunked(
         throw std::invalid_argument(
             "record chunked producer requires a valid evenly divided chunk count");
     }
-    const uint32_t blocks =
-        producer_chunked_grid_blocks(nbytes_upper, chunk_count);
+    const uint32_t blocks = producer_large_chunked_grid_blocks(
+        nbytes_upper, chunk_count, large_copy_blocks(ring, nbytes_upper));
     record_producer_chunked_kernel<<<blocks, PRODUCER_BLOCK_DIM, 0, stream>>>(
         ring, d_src, nbytes_upper, chunk_bytes_dev_ptr, chunk_count,
         emit_gate, emit_value);

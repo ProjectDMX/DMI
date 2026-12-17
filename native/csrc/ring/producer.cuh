@@ -68,20 +68,45 @@ RING_PRODUCER_HD inline uint32_t producer_grid_blocks(uint64_t nbytes) {
 
 // Grid for the chunked producers, which partition blocks evenly across
 // `nchunks` chunks and therefore need a multiple of `nchunks` blocks.  The
-// proportional grid is rounded up to that multiple while it stays within
+// raw block count (the proportional grid, or the large-copy setting below)
+// is rounded up to that multiple while it stays within
 // PRODUCER_MAX_BLOCKS; once rounding up would pass the cap, the largest
 // multiple of `nchunks` not above the cap is used instead.  Only when
 // `nchunks` itself exceeds the cap does the grid exceed it (one block per
 // chunk is the minimum the partition needs).  `nchunks == 0` is rejected by
 // the launchers; it maps to the unchunked grid here.
-RING_PRODUCER_HD inline uint32_t producer_chunked_grid_blocks(
-    uint64_t nbytes_upper, uint32_t nchunks) {
-    const uint32_t raw = producer_grid_blocks(nbytes_upper);
+RING_PRODUCER_HD inline uint32_t producer_chunked_round(
+    uint32_t raw, uint32_t nchunks) {
     if (nchunks <= 1) return raw;
     if (nchunks >= PRODUCER_MAX_BLOCKS || raw <= nchunks) return nchunks;
     const uint32_t rounded_up = ((raw - 1) / nchunks + 1) * nchunks;
     if (rounded_up <= PRODUCER_MAX_BLOCKS) return rounded_up;
     return (PRODUCER_MAX_BLOCKS / nchunks) * nchunks;
+}
+
+RING_PRODUCER_HD inline uint32_t producer_chunked_grid_blocks(
+    uint64_t nbytes_upper, uint32_t nchunks) {
+    return producer_chunked_round(producer_grid_blocks(nbytes_upper), nchunks);
+}
+
+// Copies above PRODUCER_LARGE_COPY_BYTES use the engine's
+// producer_large_blocks setting when it is set (> 0); smaller copies, and
+// every copy when it is unset, use the proportional grid.  Static and prefix
+// launches take the setting as is; chunked launches round it like the
+// proportional grid (so with more than one chunk a setting above
+// PRODUCER_MAX_BLOCKS is capped there).
+static constexpr uint64_t PRODUCER_LARGE_COPY_BYTES = 32ULL * 1024 * 1024;
+
+RING_PRODUCER_HD inline uint32_t producer_large_grid_blocks(
+    uint64_t nbytes, uint32_t large_blocks) {
+    if (large_blocks > 0 && nbytes > PRODUCER_LARGE_COPY_BYTES) return large_blocks;
+    return producer_grid_blocks(nbytes);
+}
+
+RING_PRODUCER_HD inline uint32_t producer_large_chunked_grid_blocks(
+    uint64_t nbytes_upper, uint32_t nchunks, uint32_t large_blocks) {
+    return producer_chunked_round(
+        producer_large_grid_blocks(nbytes_upper, large_blocks), nchunks);
 }
 
 #undef RING_PRODUCER_HD

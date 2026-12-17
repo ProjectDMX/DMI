@@ -3,9 +3,39 @@
 
 #include "ring_engine.h"
 
+#include <charconv>
+#include <cstdlib>
+#include <cstring>
 #include <stdexcept>
+#include <string>
 
 namespace ring {
+
+// Resolves producer_large_blocks (RingConfig > DMI_PRODUCER_LARGE_BLOCKS >
+// unset) into this engine's RingState, with its print-once flag.
+void RingEngine::init_producer_large_blocks() {
+    constexpr uint64_t kMax = (1ULL << 31) - 1;  // CUDA's grid x limit
+    uint64_t blocks = cfg_.producer_large_blocks;
+    if (blocks > kMax) {
+        throw std::invalid_argument(
+            "RingConfig: producer_large_blocks must be at most 2^31 - 1, got " +
+            std::to_string(blocks));
+    }
+    if (blocks == 0) {
+        if (const char* v = std::getenv("DMI_PRODUCER_LARGE_BLOCKS")) {
+            const char* end = v + std::strlen(v);
+            const auto [last, ec] = std::from_chars(v, end, blocks);
+            if (v == end || ec != std::errc() || last != end || blocks == 0 ||
+                blocks > kMax) {
+                throw std::invalid_argument(
+                    std::string("DMI_PRODUCER_LARGE_BLOCKS must be an integer in "
+                                "1 .. 2^31 - 1, got \"") + v + "\"");
+            }
+        }
+    }
+    ring_.state().producer_large_blocks = static_cast<uint32_t>(blocks);
+    ring_.state().producer_large_blocks_printed = &producer_large_blocks_printed_;
+}
 
 RingEngine::RingEngine(const RingConfig& cfg, ring_py::TensorMetaFifo& fifo,
                        SubmitFn submit_fn, BatchSink batch_sink)
@@ -27,6 +57,8 @@ RingEngine::RingEngine(const RingConfig& cfg, ring_py::TensorMetaFifo& fifo,
         throw std::runtime_error("RingEngine: payload_buf is not PAYLOAD_ALIGN-aligned "
                                  "(unexpected: cudaMalloc guarantees >= 256-byte alignment)");
     }
+
+    init_producer_large_blocks();
 
     const uint64_t staging_bytes = cfg.effective_staging_bytes();
     staging_.init(staging_bytes);
@@ -86,6 +118,8 @@ RingEngine::RingEngine(const RingConfig& cfg,
             "RingEngine: payload_buf is not PAYLOAD_ALIGN-aligned "
             "(unexpected: cudaMalloc guarantees >= 256-byte alignment)");
     }
+
+    init_producer_large_blocks();
 
     staging_.init(cfg.effective_staging_bytes());
     drain_ = std::make_unique<DrainThread>(ring_.state(), staging_, cfg_);

@@ -53,6 +53,11 @@ struct RingConfig {
     // Pinned staging ring size. 0 = default to payload_ring_bytes.
     uint64_t pinned_staging_bytes = 0;
 
+    // Block count for producer copies above 32 MiB (static, prefix and
+    // chunked producers).  0 (default) = not set: DMI_PRODUCER_LARGE_BLOCKS,
+    // else the proportional grid.  At most 2^31 - 1.
+    uint32_t producer_large_blocks = 0;
+
     // Drain thread poll timeout in microseconds.  Must be > 0.
     uint64_t drain_poll_timeout_us = 100;
 

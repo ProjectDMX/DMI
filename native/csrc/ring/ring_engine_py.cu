@@ -425,6 +425,7 @@ static ring::RingConfig convert(const RingConfig& c) {
     r.task_ring_entries           = c.task_ring_entries;
     r.payload_ring_bytes          = c.payload_ring_bytes;
     r.pinned_staging_bytes        = c.pinned_staging_bytes;
+    r.producer_large_blocks       = c.producer_large_blocks;
     r.drain_poll_timeout_us       = c.drain_poll_timeout_us;
     r.drain_flush.task_ratio      = c.drain_flush_task_ratio;
     r.drain_flush.payload_ratio   = c.drain_flush_payload_ratio;

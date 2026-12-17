@@ -74,6 +74,36 @@ int main() {
         }
     }
 
+    // producer_large_blocks: copies above 32 MiB use the setting; unset (0)
+    // and smaller copies keep the proportional grid.
+    constexpr uint64_t large = ring::PRODUCER_LARGE_COPY_BYTES;
+    EXPECT(large == 32ull * 1024 * 1024);
+    for (uint64_t bytes : {uint64_t(0), uint64_t(1), per_block, large - 1, large,
+                           large + 1, uint64_t(1) << 40, UINT64_MAX}) {
+        EXPECT(ring::producer_large_grid_blocks(bytes, 0) ==
+               ring::producer_grid_blocks(bytes));
+        for (uint32_t k = 1; k <= 70; ++k)
+            EXPECT(ring::producer_large_chunked_grid_blocks(bytes, k, 0) ==
+                   ring::producer_chunked_grid_blocks(bytes, k));
+    }
+    for (uint32_t setting : {1u, 7u, 64u, cap, 1000u, 0x7fffffffu}) {
+        EXPECT(ring::producer_large_grid_blocks(large, setting) ==
+               ring::producer_grid_blocks(large));
+        EXPECT(ring::producer_large_grid_blocks(large + 1, setting) == setting);
+        EXPECT(ring::producer_large_grid_blocks(UINT64_MAX, setting) == setting);
+        EXPECT(ring::producer_large_chunked_grid_blocks(large, 5, setting) ==
+               ring::producer_chunked_grid_blocks(large, 5));
+    }
+    // Chunked rounding of the setting: up to a multiple of K within the cap,
+    // else the largest multiple of K at or below it; at least K.
+    EXPECT(ring::producer_large_chunked_grid_blocks(large + 1, 5, 264) == 260);
+    EXPECT(ring::producer_large_chunked_grid_blocks(large + 1, 5, 1000) == 260);
+    EXPECT(ring::producer_large_chunked_grid_blocks(large + 1, 5, 7) == 10);
+    EXPECT(ring::producer_large_chunked_grid_blocks(large + 1, 5, 1) == 5);
+    EXPECT(ring::producer_large_chunked_grid_blocks(large + 1, 64, 64) == 64);
+    EXPECT(ring::producer_large_chunked_grid_blocks(large + 1, 1, 1000) == 1000);
+    EXPECT(ring::producer_large_chunked_grid_blocks(large + 1, 300, 7) == 300);
+
     if (failures != 0) {
         std::fprintf(stderr, "%d failure(s)\n", failures);
         return 1;

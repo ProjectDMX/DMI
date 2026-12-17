@@ -14,6 +14,7 @@ Python binding: `native/csrc/bindings.cpp` -> `RingConfig`
 |-----------|------|---------|-------------|
 | `task_ring_entries` | `uint64_t` | 1024 | Number of 64-bit publication slots in the GPU task/control ring. Power of 2 recommended. |
 | `payload_ring_bytes` | `uint64_t` | 256 MiB | Total size of the GPU circular payload byte buffer (HBM). Must be a multiple of `PAYLOAD_ALIGN` (16). |
+| `producer_large_blocks` | `uint32_t` | 0 | CUDA blocks for producer copies above 32 MiB (static, prefix and chunked producers, both ring kinds; never gather/head/fused/pack). `0` = not set: `DMI_PRODUCER_LARGE_BLOCKS`, else the proportional grid (one block per 16 KiB, at most 264). Static and prefix copies use the value as is; chunked copies with more than one chunk round it to a multiple of the chunk count within 264. Must be at most 2^31 - 1; an environment value outside 1 .. 2^31 - 1 fails engine construction. Each engine prints the effective value once to stderr, at its first copy above 32 MiB. |
 
 ## Pinned Staging
 

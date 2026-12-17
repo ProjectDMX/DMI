@@ -1221,6 +1221,7 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
       .def(py::init<>())
       .def_readwrite("task_ring_entries",         &ring_py::RingConfig::task_ring_entries)
       .def_readwrite("payload_ring_bytes",        &ring_py::RingConfig::payload_ring_bytes)
+      .def_readwrite("producer_large_blocks",     &ring_py::RingConfig::producer_large_blocks)
       .def_readwrite("pinned_staging_bytes",      &ring_py::RingConfig::pinned_staging_bytes)
       .def_readwrite("drain_poll_timeout_us",     &ring_py::RingConfig::drain_poll_timeout_us)
       .def_readwrite("drain_flush_task_ratio",     &ring_py::RingConfig::drain_flush_task_ratio)
