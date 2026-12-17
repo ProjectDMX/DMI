@@ -86,6 +86,13 @@ struct RingConfig {
     // aligned with huge-page advice; a failed allocation fails the record.
     uint64_t record_pool_cap_bytes = 0;
 
+    // Record rings: threads copying one record from staging to pageable
+    // memory, and the smallest record split across them.  0 (default) = not
+    // set: DMI_P2P_COPY_THREADS / DMI_P2P_COPY_PARALLEL_MIN_BYTES, else 1
+    // thread / 8 MiB.
+    uint64_t record_p2p_copy_threads = 0;
+    uint64_t record_p2p_copy_parallel_min_bytes = 0;
+
     // Batch handoff: with a batch consumer (BatchQueue), packed (flattened)
     // steps hand each hook's whole tensor and a segments table to the
     // consumer once, instead of one slice per request.

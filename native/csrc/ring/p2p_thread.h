@@ -159,14 +159,23 @@ private:
 // Schema-driven record path.  It intentionally has a distinct worker class
 // from P2PThread so the released inference path never selects a consumer per
 // payload.  Construction fixes the consumer for the lifetime of the ring.
+class CopyWorkers;
+
 class RecordP2PThread {
 public:
     // pool_cap_bytes: idle bytes the payload pool retains
     // (RingConfig::record_pool_cap_bytes); 0 = no pool.
+    // copy_threads, copy_parallel_min_bytes: the staging copy settings
+    // (RingConfig::record_p2p_copy_threads / _parallel_min_bytes); 0 = not
+    // set: DMI_P2P_COPY_THREADS / DMI_P2P_COPY_PARALLEL_MIN_BYTES, else 1
+    // thread / 8 MiB.  An invalid environment value throws
+    // std::invalid_argument.
     RecordP2PThread(DrainThread& drain, std::shared_ptr<RecordSink> sink,
                     RecordFailurePolicy failure_policy =
                         RecordFailurePolicy::kRaiseAtProducer,
-                    uint64_t pool_cap_bytes = 0);
+                    uint64_t pool_cap_bytes = 0,
+                    uint64_t copy_threads = 0,
+                    uint64_t copy_parallel_min_bytes = 0);
     ~RecordP2PThread() noexcept;
 
     RecordP2PThread(const RecordP2PThread&) = delete;
@@ -181,6 +190,11 @@ public:
 private:
     DrainThread&  drain_;
     RecordConsumer consumer_;
+    const uint64_t copy_threads_;
+    const uint64_t copy_parallel_min_bytes_;
+    bool copy_settings_printed_ = false;
+    // Parallel-copy workers, created at the first parallel copy.
+    std::unique_ptr<CopyWorkers> copy_workers_;
     // Payload buffers, recycled by reference count (buffer_pool.h); null
     // without a pool.  Payloads held by the sink may outlive it.
     std::unique_ptr<BufferPool> pool_;
@@ -188,6 +202,8 @@ private:
 
     void loop();
     void process(std::vector<DrainTask>& tasks);
+    void copy_record_payload(uint8_t* dst, const uint8_t* src1, uint64_t len1,
+                             const uint8_t* src2, uint64_t len2);
 };
 
 }  // namespace ring

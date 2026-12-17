@@ -434,6 +434,8 @@ static ring::RingConfig convert(const RingConfig& c) {
     r.clone_slices                = c.clone_slices;
     r.p2p_pool_cap_bytes          = c.p2p_pool_cap_bytes;
     r.record_pool_cap_bytes       = c.record_pool_cap_bytes;
+    r.record_p2p_copy_threads     = c.record_p2p_copy_threads;
+    r.record_p2p_copy_parallel_min_bytes = c.record_p2p_copy_parallel_min_bytes;
     r.batch_submit                = c.batch_submit;
     r.insert_queue_max_bytes      = c.insert_queue_max_bytes;
     r.insert_queue_max_items      = c.insert_queue_max_items;

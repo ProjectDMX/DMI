@@ -1231,6 +1231,9 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
       .def_readwrite("clone_slices",              &ring_py::RingConfig::clone_slices)
       .def_readwrite("p2p_pool_cap_bytes",        &ring_py::RingConfig::p2p_pool_cap_bytes)
       .def_readwrite("record_pool_cap_bytes",     &ring_py::RingConfig::record_pool_cap_bytes)
+      .def_readwrite("record_p2p_copy_threads",   &ring_py::RingConfig::record_p2p_copy_threads)
+      .def_readwrite("record_p2p_copy_parallel_min_bytes",
+                     &ring_py::RingConfig::record_p2p_copy_parallel_min_bytes)
       .def_readwrite("batch_submit",              &ring_py::RingConfig::batch_submit)
       .def_readwrite("insert_queue_max_bytes",    &ring_py::RingConfig::insert_queue_max_bytes)
       .def_readwrite("insert_queue_max_items",    &ring_py::RingConfig::insert_queue_max_items)
