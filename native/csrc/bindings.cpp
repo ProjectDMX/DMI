@@ -540,9 +540,94 @@ HookRowsPtr parse_hook_rows(py::handle rows_obj,
 }
 #endif
 
+#ifndef DMI_HOST_ONLY
+// Record descriptor templates, submitted with their batch ids replaced.
+// A template is only valid for outputs with the reservation bytes, shapes
+// and dtypes it was registered with; submit does not check them.
+class RecordTemplates {
+ public:
+  explicit RecordTemplates(std::shared_ptr<ring_py::RingEnginePy> engine)
+      : engine_(std::move(engine)) {}
+
+  // Descriptor template for one microbatch: parsed once, then each submit
+  // patches only the batch and microbatch id cells.
+  int add_template(std::vector<std::pair<uint64_t, bool>> items,
+                   py::sequence descriptors, const CompiledRecordSchema& schema,
+                   size_t batch_index, size_t microbatch_index) {
+    Template t{std::move(items), {}, {}};
+    for (const py::handle item : descriptors) {
+      const auto packet = py::reinterpret_borrow<py::tuple>(item);
+      const auto& bound = packet[0].cast<const CompiledRecordLayout&>();
+      if (batch_index >= bound.common.size() || microbatch_index >= bound.common.size())
+        throw py::value_error("template id index outside the common columns");
+      t.descriptors.push_back(CopyColumnarRecord(packet, schema.schema));
+      t.columns.emplace_back(bound.common[batch_index], bound.common[microbatch_index]);
+    }
+    if (t.items.size() != t.descriptors.size())
+      throw py::value_error("template reservation/descriptor count mismatch");
+    templates_.push_back(std::move(t));
+    return static_cast<int>(templates_.size()) - 1;
+  }
+
+  int submit(int template_id, int64_t batch, int64_t microbatch) {
+    const auto& t = templates_.at(template_id);
+    // Copy what the reservation reads: without the GIL another thread may
+    // add or clear templates and invalidate t.
+    auto items = t.items;
+    auto descriptors = t.descriptors;
+    for (size_t d = 0; d < descriptors.size(); ++d) {
+      for (auto& row : descriptors[d].rows) {
+        SetId(row.cells.at(t.columns[d].first), batch);
+        SetId(row.cells.at(t.columns[d].second), microbatch);
+      }
+    }
+    py::gil_scoped_release release;
+    const int result = engine_->reserve_record(items);
+    if (result != ring_py::RingEnginePy::STEP_OVERSIZED)
+      engine_->push_record_descriptors(std::move(descriptors));
+    return result;
+  }
+
+  // Drops every template; earlier ids become invalid and ids restart at 0.
+  void clear_templates() { templates_.clear(); }
+
+ private:
+  struct Template {
+    std::vector<std::pair<uint64_t, bool>> items;
+    std::vector<ring::RecordDescriptor> descriptors;
+    std::vector<std::pair<size_t, size_t>> columns;
+  };
+  // Keep the cell's encoded integer width (Int32 or Int64 column).
+  static void SetId(ring::EncodedRecordCell& cell, int64_t value) {
+    if (auto* v = std::get_if<int64_t>(&cell)) { *v = value; return; }
+    if (auto* v = std::get_if<int32_t>(&cell)) {
+      if (value < std::numeric_limits<int32_t>::min() ||
+          value > std::numeric_limits<int32_t>::max())
+        throw py::value_error("record INT32 value is out of range");
+      *v = static_cast<int32_t>(value);
+      return;
+    }
+    throw std::runtime_error("template id cell is not an integer");
+  }
+  std::shared_ptr<ring_py::RingEnginePy> engine_;
+  std::vector<Template> templates_;
+};
+#endif
+
 }  // namespace
 
 PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
+#ifndef DMI_HOST_ONLY
+  py::class_<RecordTemplates>(m, "RecordTemplates")
+      .def(py::init<std::shared_ptr<ring_py::RingEnginePy>>(), py::arg("engine"))
+      .def("add_template", &RecordTemplates::add_template, py::arg("items"),
+           py::arg("descriptors"), py::arg("schema"), py::arg("batch_index"),
+           py::arg("microbatch_index"))
+      .def("submit", &RecordTemplates::submit, py::arg("template_id"),
+           py::arg("batch"), py::arg("microbatch"))
+      .def("clear_templates", &RecordTemplates::clear_templates);
+#endif
+
 #ifndef DMI_HOST_ONLY
   m.attr("PAYLOAD_ALIGN") = ring::PAYLOAD_ALIGN;
   py::class_<CompiledRecordSchema, std::shared_ptr<CompiledRecordSchema>>(m, "_CompiledRecordSchema");
