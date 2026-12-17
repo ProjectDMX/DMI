@@ -1,20 +1,11 @@
 #include "d2h_window_progress.h"
+#include "cuda_check.h"
 #include "d2h_window_marker.h"
 
 #include <stdexcept>
 #include <string>
 
 namespace ring {
-namespace {
-
-void check_cuda(cudaError_t error, const char* operation) {
-    if (error == cudaSuccess)
-        return;
-    throw std::runtime_error(std::string(operation) +
-                             " failed: " + cudaGetErrorString(error));
-}
-
-}  // namespace
 
 PackedVersionCounterProgressSource::PackedVersionCounterProgressSource(int owner_device)
     : owner_device_(owner_device) {

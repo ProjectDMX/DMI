@@ -1,5 +1,6 @@
 #include "d2h_window_subsystem.h"
 
+#include "cuda_check.h"
 #include "d2h_window_pattern.h"
 
 #include <cstdio>
@@ -9,13 +10,6 @@
 
 namespace ring {
 namespace {
-
-void check_cuda(cudaError_t error, const char* operation) {
-    if (error == cudaSuccess)
-        return;
-    throw std::runtime_error(std::string(operation) +
-                             " failed: " + cudaGetErrorString(error));
-}
 
 void validate_configuration(const RecurringD2HWindowConfig& config) {
     if (config.minimum_record_probe_retry_interval_occurrences == 0) {
@@ -154,8 +148,15 @@ bool RecurringD2HWindowSubsystem::define_after_version_exhaustion(
             std::lock_guard<std::mutex> lock(control_mu_);
             version_reuse_in_progress_ = false;
         }
-        if (pause_token.has_value())
-            drain_pause.resume(*pause_token);
+        if (pause_token.has_value()) {
+            try {
+                drain_pause.resume(*pause_token);
+            } catch (...) {
+                // resume() rejects a token the drain loop cannot act on.  We
+                // are already unwinding, so that must not replace the failure
+                // the caller needs to see.
+            }
+        }
         throw;
     }
 }

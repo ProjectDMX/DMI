@@ -237,6 +237,19 @@ def test_ring_runtime_api_requires_an_enabled_transport():
         engine.flush_and_wait()
 
 
+@pytest.mark.parametrize("deferred", [False, True])
+def test_closed_engine_cannot_create_a_record_runtime(deferred):
+    if deferred:
+        engine = MonitoringEngine(ring_config=object())
+    else:
+        engine, _, _ = _engine_with_fake_ring()
+        engine._ring_config = object()
+    engine.close()
+
+    with pytest.raises(RuntimeError, match="Ring transport is not enabled"):
+        engine.create_record_runtime(object())
+
+
 def test_create_record_runtime_is_additive_and_uses_active_transport(monkeypatch):
     from dmi.records import (
         RecordCellType,

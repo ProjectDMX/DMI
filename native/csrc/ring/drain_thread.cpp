@@ -204,8 +204,18 @@ bool DrainThread::force_flush_and_wait_until(
 DrainPauseToken DrainThread::pause_after_flush_and_wait() {
     uint64_t generation = 0;
     {
-        std::lock_guard<std::mutex> lock(mu_);
+        std::unique_lock<std::mutex> lock(mu_);
         if (drain_failure_) std::rethrow_exception(drain_failure_);
+        // Only one pause may be outstanding.  The loop acknowledges just the
+        // newest requested generation, so two concurrent requesters would each
+        // leave with a token while only the newer one could ever resume; the
+        // loop would then wait forever and every later force_flush_and_wait()
+        // or reserve_record() would hang behind it.  Queue instead.
+        pause_entry_cv_.wait(lock, [this] {
+            return !pause_outstanding_ || static_cast<bool>(drain_failure_);
+        });
+        if (drain_failure_) std::rethrow_exception(drain_failure_);
+        pause_outstanding_ = true;
         generation = ++pause_requested_generation_;
         notified_ = true;
     }
@@ -216,21 +226,36 @@ DrainPauseToken DrainThread::pause_after_flush_and_wait() {
         return pause_acknowledged_generation_ >= generation ||
             static_cast<bool>(drain_failure_);
     });
-    if (drain_failure_) std::rethrow_exception(drain_failure_);
+    if (drain_failure_) {
+        // The loop will never acknowledge this request; release the slot so a
+        // later caller reports the failure instead of blocking on entry.
+        std::exception_ptr failure = drain_failure_;
+        pause_outstanding_ = false;
+        lock.unlock();
+        pause_entry_cv_.notify_one();
+        std::rethrow_exception(failure);
+    }
     return DrainPauseToken{generation};
 }
 
 void DrainThread::resume(DrainPauseToken token) {
     {
         std::lock_guard<std::mutex> lock(mu_);
-        if (token.generation == 0 ||
+        if (token.generation == 0 || !pause_outstanding_ ||
             token.generation != pause_acknowledged_generation_ ||
             token.generation <= pause_resumed_generation_) {
-            return;
+            // Silently ignoring a token the loop cannot act on leaves the drain
+            // paused for good, which surfaces later as an unrelated hang.  Fail
+            // where the mistake is.
+            throw std::logic_error(
+                "DrainThread::resume: token does not match the outstanding "
+                "pause");
         }
         pause_resumed_generation_ = token.generation;
+        pause_outstanding_ = false;
     }
     cv_.notify_one();
+    pause_entry_cv_.notify_one();
 }
 
 void DrainThread::record_drain_failure(std::exception_ptr failure) {
@@ -246,6 +271,7 @@ void DrainThread::record_drain_failure(std::exception_ptr failure) {
         flush_completed_generation_ = flush_requested_generation_;
     }
     flush_done_cv_.notify_all();
+    pause_entry_cv_.notify_all();
 
     if (!first_failure) return;
     try {
@@ -555,13 +581,22 @@ bool DrainThread::do_window_decision() {
             staging_free = staging_.free_bytes();
         }
 
-        uint64_t full_count = 0;
-        uint64_t full_bytes = 0;
-        for (const uint64_t actual_bytes : scanned_) {
-            const uint64_t aligned = align_up(actual_bytes, PAYLOAD_ALIGN);
-            if (aligned > staging_free - full_bytes) break;
-            full_bytes += aligned;
-            ++full_count;
+        // pending_bytes_ is already the aligned sum of scanned_, so the prefix
+        // walk is only needed when the backlog cannot fit whole.  In ACTIVE
+        // mode data is deliberately held back and scanned_ grows toward
+        // task_ring_entries, and this runs every drain_poll_timeout_us while
+        // holding the lock prepare_step()/reserve_record() need.
+        uint64_t full_count = pending_entries_;
+        uint64_t full_bytes = pending_bytes_;
+        if (pending_bytes_ > staging_free) {
+            full_count = 0;
+            full_bytes = 0;
+            for (const uint64_t actual_bytes : scanned_) {
+                const uint64_t aligned = align_up(actual_bytes, PAYLOAD_ALIGN);
+                if (aligned > staging_free - full_bytes) break;
+                full_bytes += aligned;
+                ++full_count;
+            }
         }
 
         D2HWindowAvailability availability{};
@@ -659,6 +694,9 @@ void DrainThread::loop() {
         if (flush_generation != 0 || pause_generation != 0) {
             bool moved_data = false;
             try {
+                // A full flush can outlast a window entirely, so the next poll
+                // must not read its counter and clock as a fresh observation.
+                if (grant_controller_) grant_controller_->note_observation_gap();
                 moved_data = do_full_flush();
                 if (moved_data && counts_for_fallback &&
                     capacity_flush_callback_) {
@@ -776,6 +814,7 @@ void DrainThread::loop() {
 
         if (needs_flush) {
             try {
+                if (grant_controller_) grant_controller_->note_observation_gap();
                 {
                     std::unique_lock<std::mutex> lk(staging_mu_);
                     telemetry_.wait_for_space(staging_cv_, lk, [&] {

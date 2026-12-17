@@ -8,6 +8,7 @@
   all delivered, byte for byte.
 * Ring-full waits count toward the batched fallback; oversized
   reservations do not.
+* Pattern activation is logged only with ``debug_enabled``.
 """
 
 from __future__ import annotations
@@ -251,5 +252,19 @@ def test_an_oversized_reservation_does_not_count_toward_the_fallback():
         assert len(run.target.copies) == 2
         assert torch.equal(run.target.copies[1].reshape(-1).view(torch.uint8),
                            large.cpu().view(torch.uint8))
+    finally:
+        run.close()
+
+
+@pytest.mark.parametrize("debug", [False, True])
+def test_pattern_activation_is_logged_only_with_debug(capfd, debug):
+    windows = _windows()
+    windows.debug_enabled = debug
+    run = _Run(payload_bytes=1 << 20, windows=windows)
+    try:
+        capfd.readouterr()
+        run.activate(period=4, windows=[(0, 2)])
+        err = capfd.readouterr().err
+        assert err.count("[d2h_window] active version=") == (1 if debug else 0)
     finally:
         run.close()
