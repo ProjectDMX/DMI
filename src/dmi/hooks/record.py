@@ -52,6 +52,22 @@ class RecordType(IntEnum):
     PER_EXECUTION = 2
 
 
+def plain_eager_execution() -> bool:
+    """Whether nothing traces or observes this call.
+
+    False under torch.compile or torch.jit tracing, an enabled autograd
+    profiler, or CUDA stream capture. Fast paths that skip nn.Module call
+    machinery or operator dispatch, or that replace eager ops, run only when
+    this is True, so tracing and profiling always see the original path.
+    """
+    return not (
+        torch.autograd.profiler._is_profiler_enabled
+        or torch.compiler.is_compiling()
+        or torch._C._get_tracing_state() is not None
+        or (torch.cuda.is_available() and torch.cuda.is_current_stream_capturing())
+    )
+
+
 @dataclass(frozen=True, slots=True)
 class HookOutput:
     """One tensor output and any device tensors consumed by its transport."""
@@ -65,6 +81,16 @@ class HookOutput:
         object.__setattr__(self, "producer_meta", tuple(self.producer_meta))
         if not all(isinstance(item, torch.Tensor) for item in self.producer_meta):
             raise TypeError("HookOutput producer metadata must contain only tensors")
+
+    @classmethod
+    def _trusted(
+        cls, tensor: torch.Tensor, producer_meta: tuple[torch.Tensor, ...],
+    ) -> "HookOutput":
+        """Integration-owned constructor for already validated tensors."""
+        output = object.__new__(cls)
+        object.__setattr__(output, "tensor", tensor)
+        object.__setattr__(output, "producer_meta", producer_meta)
+        return output
 
 
 @dataclass(frozen=True, slots=True)
@@ -427,6 +453,7 @@ class HookPointV1(nn.Module):
 
 
 __all__ = [
+    "plain_eager_execution",
     "OutputSizingMode",
     "HookOutput",
     "HookPointV1",

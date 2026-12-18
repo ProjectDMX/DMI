@@ -22,6 +22,7 @@ namespace py = pybind11;
 #include "dmx_host_engine.h"
 #ifndef DMI_HOST_ONLY
 #include "clickhouse_record_sink.h"
+#include "testing_record_sink.h"
 #include "reference_python_capture_sink.h"
 #include "ring/batch_queue.h"
 #include "ring/capture_lease.h"
@@ -1305,6 +1306,33 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
              return MakeClickHouseRecordSink(std::move(host));
            }),
            py::arg("host_engine"));
+  // Test-only: not exported by dmi.transport.native.
+  py::class_<dmx_host::TestingRecordSink, ring::RecordSink,
+             std::shared_ptr<dmx_host::TestingRecordSink>>(m, "_TestingRecordSink")
+      .def(py::init([](py::object schema, std::string base_folder, int64_t rank) {
+          auto copied = CopyRecordSchema(schema);
+          py::gil_scoped_release release;
+          return std::make_shared<dmx_host::TestingRecordSink>(
+              std::move(copied), std::move(base_folder), rank);
+      }), py::arg("schema"), py::arg("base_folder"), py::arg("rank"))
+      .def("submit", [](dmx_host::TestingRecordSink& self, py::object descriptor, at::Tensor payload) {
+          auto copied = CopyRecordDescriptor(descriptor, self.schema());
+          py::gil_scoped_release release;
+          self.submit({std::move(copied), std::move(payload)});
+      }, py::arg("descriptor"), py::arg("payload"))
+      .def("flush_and_wait", [](dmx_host::TestingRecordSink& self, double timeout_s) {
+          if (!std::isfinite(timeout_s) || timeout_s < 0.0)
+              throw std::invalid_argument("timeout_s must be finite and non-negative");
+          const double milliseconds = std::ceil(timeout_s * 1000.0);
+          if (milliseconds >= static_cast<double>(std::numeric_limits<int64_t>::max()))
+              throw std::invalid_argument("timeout_s exceeds the representable duration");
+          return self.flush_and_wait(ring::RecordSink::Duration(
+              static_cast<int64_t>(milliseconds)));
+      }, py::arg("timeout_s") = 600.0,
+           py::call_guard<py::gil_scoped_release>())
+      .def("close", &dmx_host::TestingRecordSink::close,
+           py::call_guard<py::gil_scoped_release>())
+      .def("rethrow_if_failed", &dmx_host::TestingRecordSink::rethrow_if_failed);
   py::class_<dmi_capture::ReferencePythonCaptureSink, ring::RecordSink,
              std::shared_ptr<dmi_capture::ReferencePythonCaptureSink>>(
       m, "ReferencePythonCaptureSink")
