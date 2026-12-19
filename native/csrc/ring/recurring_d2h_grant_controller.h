@@ -95,14 +95,24 @@ class RecurringD2HGrantController final : public D2HGrantController {
 
     struct VersionBundle {
         D2HWindowPackedProgressLayout::Version version;
+        uint64_t period;
+        std::vector<D2HWindowOffset> offsets;
         D2HWindowPatternMatcher matcher;
         std::vector<WindowState> windows;
         std::optional<uint64_t> last_capacity_forced_flush_counter;
+        // Occurrences restart at 0 in every version.  A redefinition of the
+        // same pattern keeps its policies, which schedule retries by
+        // occurrence, so their occurrences continue from here.
+        uint64_t occurrence_base{0};
     };
 
     std::unique_ptr<VersionBundle>
     make_bundle(D2HWindowPackedProgressLayout::Version version, uint64_t period,
-                const std::vector<D2HWindowOffset>& windows) const;
+                const std::vector<D2HWindowOffset>& windows,
+                bool create_policies) const;
+    void create_missing_policies(VersionBundle& bundle) const;
+    void carry_policies(VersionBundle& previous, VersionBundle& next,
+                        const std::optional<D2HWindowProgressSnapshot>& last_seen) const;
     void reconcile_progress();
     void observe_progress(const D2HWindowProgressSnapshot& progress,
                           D2HWindowClock::time_point now);

@@ -918,6 +918,103 @@ void test_suspend_discards_only_incomplete_timing() {
     EXPECT(mode.mode() == ring::D2HWindowMode::ENABLED_FALLBACK);
 }
 
+void admit_and_complete(ring::RecurringD2HGrantController& controller,
+                        FakeProgress& progress,
+                        ring::D2HWindowPackedProgressLayout::Version version,
+                        ring::D2HWindowPackedProgressLayout::Counter counter) {
+    progress.snapshot = {version, counter};
+    auto admission = controller.poll(available(64, 32));
+    EXPECT(admission.has_value());
+    if (!admission)
+        return;
+    EXPECT(controller.commit(*admission, 64));
+    controller.complete(*admission, 64);
+}
+
+void test_identical_redefinition_keeps_learned_policies() {
+    FakeProgress progress;
+    ring::D2HWindowModeController mode(3);
+    std::vector<std::shared_ptr<PolicyLog>> logs;
+    auto factory = [&logs]() -> std::unique_ptr<ring::D2HWindowGrantPolicy> {
+        auto log = std::make_shared<PolicyLog>();
+        logs.push_back(log);
+        return std::make_unique<TrackingPolicy>(std::move(log));
+    };
+    ring::RecurringD2HGrantController controller(progress, mode, factory, nullptr);
+
+    controller.install_pending(1, 10, {{1, 4}, {6, 9}});
+    admit_and_complete(controller, progress, 1, 1);   // window 0, occurrence 0
+    admit_and_complete(controller, progress, 1, 21);  // window 0, occurrence 2
+    EXPECT(logs.size() == 2);
+
+    // Evaluation or a checkpoint save redefines the same pattern at counter 0.
+    controller.install_pending(2, 10, {{1, 4}, {6, 9}});
+    admit_and_complete(controller, progress, 2, 1);
+    EXPECT(logs.size() == 2);
+    EXPECT(logs[0]->attempts.size() == 3);
+    if (logs[0]->attempts.size() == 3) {
+        EXPECT(logs[0]->attempts[0].occurrence == 0);
+        EXPECT(logs[0]->attempts[1].occurrence == 2);
+        EXPECT(logs[0]->attempts[2].occurrence > 2);
+    }
+
+    // A second identical redefinition keeps counting upward.
+    controller.install_pending(3, 10, {{1, 4}, {6, 9}});
+    admit_and_complete(controller, progress, 3, 6);   // window 1, occurrence 0
+    EXPECT(logs.size() == 2);
+    EXPECT(logs[1]->attempts.size() == 1);
+    if (logs[0]->attempts.size() == 3 && logs[1]->attempts.size() == 1)
+        EXPECT(logs[1]->attempts[0].occurrence > logs[0]->attempts[2].occurrence);
+}
+
+void test_different_pattern_starts_fresh_policies() {
+    FakeProgress progress;
+    ring::D2HWindowModeController mode(3);
+    std::vector<std::shared_ptr<PolicyLog>> logs;
+    auto factory = [&logs]() -> std::unique_ptr<ring::D2HWindowGrantPolicy> {
+        auto log = std::make_shared<PolicyLog>();
+        logs.push_back(log);
+        return std::make_unique<TrackingPolicy>(std::move(log));
+    };
+    ring::RecurringD2HGrantController controller(progress, mode, factory, nullptr);
+
+    controller.install_pending(1, 10, {{1, 4}});
+    admit_and_complete(controller, progress, 1, 21);
+    controller.install_pending(2, 12, {{1, 4}});
+    admit_and_complete(controller, progress, 2, 1);
+    EXPECT(logs.size() == 2);
+    EXPECT(logs[0]->attempts.size() == 1);
+    EXPECT(logs[1]->attempts.size() == 1);
+    if (logs[1]->attempts.size() == 1)
+        EXPECT(logs[1]->attempts[0].occurrence == 0);
+
+    controller.install_pending(3, 12, {{1, 5}});
+    admit_and_complete(controller, progress, 3, 1);
+    EXPECT(logs.size() == 3);
+}
+
+void test_skipped_identical_pending_pattern_still_gets_policies() {
+    FakeProgress progress;
+    ring::D2HWindowModeController mode(3);
+    std::vector<std::shared_ptr<PolicyLog>> logs;
+    auto factory = [&logs]() -> std::unique_ptr<ring::D2HWindowGrantPolicy> {
+        auto log = std::make_shared<PolicyLog>();
+        logs.push_back(log);
+        return std::make_unique<TrackingPolicy>(std::move(log));
+    };
+    ring::RecurringD2HGrantController controller(progress, mode, factory, nullptr);
+
+    controller.install_pending(1, 10, {{1, 4}});
+    controller.install_pending(2, 12, {{1, 4}});
+    controller.install_pending(3, 12, {{1, 4}});
+    controller.cancel_pending(2);
+    admit_and_complete(controller, progress, 1, 1);
+    admit_and_complete(controller, progress, 3, 1);
+    EXPECT(!logs.empty());
+    if (!logs.empty())
+        EXPECT(logs.back()->attempts.size() == 1);
+}
+
 }  // namespace
 
 int main() {
@@ -941,6 +1038,9 @@ int main() {
     test_pending_pattern_queue_skips_obsolete_versions();
     test_pending_pattern_queue_enforces_epochs_and_clears();
     test_pending_pattern_queue_cancels_only_the_requested_version();
+    test_identical_redefinition_keeps_learned_policies();
+    test_different_pattern_starts_fresh_policies();
+    test_skipped_identical_pending_pattern_still_gets_policies();
     std::printf("Results: %d passed, %d failed\n", passed, failed);
     return failed == 0 ? EXIT_SUCCESS : EXIT_FAILURE;
 }

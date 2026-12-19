@@ -23,6 +23,8 @@ class D2HWindowPatternMatcher {
     uint64_t next_window_begin(const D2HWindowOccurrence& window) const noexcept;
     uint64_t period() const noexcept { return period_; }
     uint64_t window_count() const noexcept { return windows_.size(); }
+    bool same_pattern(uint64_t period,
+                      const std::vector<D2HWindowOffset>& windows) const noexcept;
 
   private:
     uint64_t period_{0};

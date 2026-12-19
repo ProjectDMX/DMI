@@ -598,6 +598,9 @@ the entry-count trigger and the other `drain_flush` rules still apply. A
 too-small learned window
 periodically probes one complete record. Repeated failures wait increasingly
 long multiples of `minimum_record_probe_retry_interval_occurrences`.
+Defining a new version with the same `period` and `windows` as the active one
+(for example to restart its counter) keeps each window's learned grant; any
+other pattern starts learning from scratch.
 
 `RecordRuntime.set_d2h_window_suspended(suspended, *, timeout_s=600.0)`
 switches the windows off and on without losing what the drain learned, for

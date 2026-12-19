@@ -51,6 +51,19 @@ D2HWindowPatternMatcher::match(uint64_t counter) const noexcept {
     return std::nullopt;
 }
 
+bool D2HWindowPatternMatcher::same_pattern(
+    uint64_t period, const std::vector<D2HWindowOffset>& windows) const noexcept {
+    if (period != period_ || windows.size() != windows_.size())
+        return false;
+    for (size_t index = 0; index < windows_.size(); ++index) {
+        if (windows[index].begin != windows_[index].begin ||
+            windows[index].end != windows_[index].end) {
+            return false;
+        }
+    }
+    return true;
+}
+
 uint64_t D2HWindowPatternMatcher::next_window_begin(
     const D2HWindowOccurrence& window) const noexcept {
     if (window.window_index + 1 < windows_.size()) {

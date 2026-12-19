@@ -23,32 +23,61 @@ RecurringD2HGrantController::RecurringD2HGrantController(
 std::unique_ptr<RecurringD2HGrantController::VersionBundle>
 RecurringD2HGrantController::make_bundle(
     D2HWindowPackedProgressLayout::Version version, uint64_t period,
-    const std::vector<D2HWindowOffset>& windows) const {
+    const std::vector<D2HWindowOffset>& windows, bool create_policies) const {
     auto bundle = std::make_unique<VersionBundle>(VersionBundle{
         version,
+        period,
+        windows,
         D2HWindowPatternMatcher(period, windows),
         {},
         std::nullopt,
+        0,
     });
-    bundle->windows.reserve(windows.size());
-    for (size_t index = 0; index < windows.size(); ++index) {
-        bundle->windows.push_back(WindowState{
-            policy_factory_(),
-            std::nullopt,
-            std::nullopt,
-            std::nullopt,
-        });
-        if (!bundle->windows.back().policy) {
+    bundle->windows.resize(windows.size());
+    if (create_policies)
+        create_missing_policies(*bundle);
+    return bundle;
+}
+
+void RecurringD2HGrantController::create_missing_policies(
+    VersionBundle& bundle) const {
+    for (auto& window : bundle.windows) {
+        if (window.policy)
+            continue;
+        window.policy = policy_factory_();
+        if (!window.policy) {
             throw std::logic_error("D2H window policy factory returned null");
         }
     }
-    return bundle;
+}
+
+void RecurringD2HGrantController::carry_policies(
+    VersionBundle& previous, VersionBundle& next,
+    const std::optional<D2HWindowProgressSnapshot>& last_seen) const {
+    // Only learned grants cross the redefinition.  The new bundle's timing,
+    // spent and missed occurrences and capacity-flush counter start empty:
+    // observations spanning the gap are not usable.
+    uint64_t last_occurrence = 0;
+    if (last_seen.has_value() && last_seen->version == previous.version)
+        last_occurrence = last_seen->counter / previous.matcher.period();
+    next.occurrence_base = previous.occurrence_base + last_occurrence + 1;
+    for (size_t index = 0; index < next.windows.size(); ++index)
+        next.windows[index].policy = std::move(previous.windows[index].policy);
 }
 
 void RecurringD2HGrantController::install_pending(
     D2HWindowPackedProgressLayout::Version version, uint64_t period,
     const std::vector<D2HWindowOffset>& windows) {
-    auto bundle = make_bundle(version, period, windows);
+    bool reuses_policies = false;
+    {
+        std::lock_guard<std::mutex> lock(bundle_control_mu_);
+        const VersionBundle* latest = !pending_bundles_.empty()
+            ? pending_bundles_.back().get() : current_bundle_.get();
+        reuses_policies = latest && latest->matcher.same_pattern(period, windows);
+    }
+    // A redefinition of the latest pattern takes its policies when it is
+    // promoted; any other pattern gets fresh ones here.
+    auto bundle = make_bundle(version, period, windows, !reuses_policies);
     std::lock_guard<std::mutex> lock(bundle_control_mu_);
     if (!pending_bundles_.empty() &&
         version <= pending_bundles_.back()->version) {
@@ -148,8 +177,15 @@ void RecurringD2HGrantController::reconcile_progress() {
     if (matching_index < pending_bundles_.size()) {
         for (size_t index = 0; index < matching_index; ++index)
             pending_bundles_.pop_front();
+        auto previous = std::move(current_bundle_);
         current_bundle_ = std::move(pending_bundles_.front());
         pending_bundles_.pop_front();
+        if (previous &&
+            previous->matcher.same_pattern(current_bundle_->period,
+                                           current_bundle_->offsets)) {
+            carry_policies(*previous, *current_bundle_, cached_progress_);
+        }
+        create_missing_policies(*current_bundle_);
         cached_progress_ = observed;
         mode_.record_pattern_version_activation();
         if (debug_logger_)
@@ -274,7 +310,8 @@ std::optional<D2HWindowAdmission> RecurringD2HGrantController::poll(
     auto& state = current_bundle_->windows.at(occurrence->window_index);
     if (state.spent_occurrence == occurrence->occurrence)
         return std::nullopt;
-    auto decision = state.policy->choose(occurrence->occurrence, availability);
+    auto decision = state.policy->choose(
+        current_bundle_->occurrence_base + occurrence->occurrence, availability);
     if (!decision.has_value())
         return std::nullopt;
     // observe_progress() has just opened or refreshed this occurrence's timing
@@ -395,7 +432,7 @@ void RecurringD2HGrantController::complete(
 
     auto& state = current_bundle_->windows.at(admission.window.window_index);
     const auto policy_observation = state.policy->observe(D2HWindowAttempt{
-        admission.window.occurrence,
+        current_bundle_->occurrence_base + admission.window.occurrence,
         actual_bytes,
         overran,
         admission.decision,
