@@ -11,6 +11,7 @@
 #include "ring_config.h"
 #include "ring_debug.h"
 #include "record_stall_budget.h"
+#include "steady_wait.h"
 
 #include <ATen/ATen.h>
 #include <cassert>
@@ -198,8 +199,8 @@ bool DrainThread::force_flush_and_wait_until(
     cv_.notify_one();
 
     std::unique_lock<std::mutex> lk(mu_);
-    const bool completed = flush_done_cv_.wait_until(
-        lk, deadline, [this, generation] {
+    const bool completed = wait_until_steady(
+        flush_done_cv_, lk, deadline, [this, generation] {
             return flush_completed_generation_ >= generation ||
                    static_cast<bool>(drain_failure_);
         });
@@ -304,7 +305,7 @@ bool DrainThread::set_window_suspended_until(
         deadline > std::chrono::steady_clock::time_point::max() - grace
             ? std::chrono::steady_clock::time_point::max()
             : deadline + grace;
-    const bool ready = flush_done_cv_.wait_until(lk, answer_by, [&] {
+    const bool ready = wait_until_steady(flush_done_cv_, lk, answer_by, [&] {
         return window_ack_generation_ >= generation || drain_failure_ || !running_;
     });
     if (drain_failure_) std::rethrow_exception(drain_failure_);

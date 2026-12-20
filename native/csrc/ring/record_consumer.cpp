@@ -1,4 +1,5 @@
 #include "record_consumer.h"
+#include "steady_wait.h"
 
 #include <ATen/ATen.h>
 
@@ -189,8 +190,9 @@ bool RecordConsumer::wait_until_idle(
         throw std::invalid_argument(
             "record consumer timeout must be non-negative");
     }
+    const auto deadline = steady_deadline_after(timeout);
     std::unique_lock<std::mutex> lock(mu_);
-    const bool ready = idle_cv_.wait_for(lock, timeout, [this] {
+    const bool ready = wait_until_steady(idle_cv_, lock, deadline, [this] {
         return failure_ || (descriptors_.empty() && active_payloads_ == 0 &&
                             payloads_to_discard_ == 0);
     });

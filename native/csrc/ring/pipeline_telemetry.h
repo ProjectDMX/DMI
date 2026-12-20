@@ -2,6 +2,7 @@
 // stages.  No device reads and no added synchronization.
 #pragma once
 #include "host_wait_counter.h"
+#include "steady_wait.h"
 
 #include <atomic>
 #include <chrono>
@@ -22,14 +23,16 @@ public:
         if (!ready()) staging_wait.measure([&] { cv.wait(lock, ready); });
     }
     // Bounded variant: returns whether `ready` held before `deadline`.
-    template <class Clock, class Duration, class Predicate>
+    template <class Predicate>
     bool wait_for_space_until(std::condition_variable& cv,
                               std::unique_lock<std::mutex>& lock,
-                              std::chrono::time_point<Clock, Duration> deadline,
+                              std::chrono::steady_clock::time_point deadline,
                               Predicate ready) {
         if (ready()) return true;
         bool satisfied = false;
-        staging_wait.measure([&] { satisfied = cv.wait_until(lock, deadline, ready); });
+        staging_wait.measure([&] {
+            satisfied = wait_until_steady(cv, lock, deadline, ready);
+        });
         return satisfied;
     }
     // One task's latency from first seen published to committed to the P2P

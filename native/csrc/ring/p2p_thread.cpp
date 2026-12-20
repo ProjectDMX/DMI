@@ -4,6 +4,7 @@
 #include "p2p_thread.h"
 #include "buffer_pool.h"
 #include "pinned_staging.h"
+#include "steady_wait.h"
 
 #include <ATen/ATen.h>
 #include <algorithm>
@@ -215,7 +216,7 @@ bool P2PThread::wait_until_processed_until(
     auto reached = [&] {
         return tasks_processed_.load(std::memory_order_acquire) >= target;
     };
-    barrier_cv_.wait_until(lk, deadline, [&] { return reached() || stopped_; });
+    wait_until_steady(barrier_cv_, lk, deadline, [&] { return reached() || stopped_; });
     return reached();
 }
 
