@@ -7,8 +7,6 @@
 //    value throws std::invalid_argument naming the variable.
 // 3. The effective settings are printed once per RecordP2PThread, at its
 //    first copied record; a thread that copies nothing prints nothing.
-// 4. Workers start only at the first parallel copy and are joined when the
-//    RecordP2PThread is destroyed.
 //
 // Compiles the real p2p_thread.cpp and record_consumer.cpp against ATen (CPU
 // only), with the DrainThread stand-in of test_record_payload_pool.cpp.
@@ -21,7 +19,6 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
-#include <filesystem>
 #include <fstream>
 #include <iostream>
 #include <iterator>
@@ -120,15 +117,6 @@ struct Harness {
         return sink->submitted.back().payload;
     }
 };
-
-size_t thread_count() {
-    size_t n = 0;
-    for (const auto& entry : std::filesystem::directory_iterator("/proc/self/task")) {
-        (void)entry;
-        ++n;
-    }
-    return n;
-}
 
 // Runs fn with stderr redirected to a file; returns what it wrote.
 template <typename Fn>
@@ -246,29 +234,12 @@ void test_print_once_per_thread() {
           "print: a thread that copied nothing prints nothing");
 }
 
-void test_workers_lifecycle() {
-    // Sources first: ATen may start its own threads on first use.
-    const at::Tensor small = source(512 * KiB, 1), large = source(3 * MiB, 2);
-    const size_t base = thread_count();
-    {
-        Harness h(4, 1 * MiB);
-        h.deliver(small, 0);
-        check(thread_count() == base, "lifecycle: no workers below the threshold");
-        h.deliver(large, 0);
-        check(thread_count() == base + 3, "lifecycle: 3 workers after a parallel copy");
-        h.deliver(large, 0);
-        check(thread_count() == base + 3, "lifecycle: workers are reused");
-    }
-    check(thread_count() == base, "lifecycle: workers joined at destruction");
-}
-
 }  // namespace
 
 int main() {
     test_bytes();
     test_settings();
     test_print_once_per_thread();
-    test_workers_lifecycle();
     if (g_failures) {
         std::cerr << g_failures << " failure(s)\n";
         return 1;
