@@ -46,7 +46,7 @@ def test_plain_eager_execution_is_false_while_compiling() -> None:
 
 @pytest.mark.cpu
 @pytest.mark.skipif(os.environ.get("PYTORCH_JIT") == "0", reason="TorchScript disabled")
-def test_plain_eager_execution_is_false_under_jit_trace() -> None:
+def test_plain_eager_execution_is_false_under_jit_trace(monkeypatch) -> None:
     from dmi.hooks.record import plain_eager_execution
 
     seen: list[bool] = []
@@ -55,9 +55,15 @@ def test_plain_eager_execution_is_false_under_jit_trace() -> None:
         seen.append(plain_eager_execution())
         return x * 2
 
-    with warnings.catch_warnings():
-        warnings.simplefilter("ignore")
-        torch.jit.trace(body, torch.ones(2), check_trace=False)
+    if hasattr(torch.jit, "trace"):
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore")
+            torch.jit.trace(body, torch.ones(2), check_trace=False)
+    else:
+        # Newer torch has no torch.jit.trace; set the tracing state it reads.
+        with monkeypatch.context() as m:
+            m.setattr(torch._C, "_get_tracing_state", lambda: object())
+            body(torch.ones(2))
     assert seen == [False]
     assert plain_eager_execution() is True
 
