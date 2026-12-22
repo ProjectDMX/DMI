@@ -246,6 +246,9 @@ class RecordRuntime(Generic[MetadataT]):
         self._combined_submit = transport.reserve_and_submit_records
         bind_encoder = getattr(record_format, "_bind_native_encoder", None)
         self._native_encode = bind_encoder(transport) if bind_encoder is not None else None
+        # Optional: undoes a format's per-descriptor bookkeeping for a
+        # descriptor that was encoded but not scheduled.
+        self._discard_encoded = getattr(record_format, "_discard_encoded", None)
         self._next_output_id = _DYNAMIC_OUTPUT_ID_BASE
         self._output_name_to_id: dict[str, int] = {}
         self._output_specs_by_name: dict[str, Any] = {}
@@ -428,11 +431,15 @@ class RecordRuntime(Generic[MetadataT]):
         reservation_bytes: int | None,
     ) -> StepReservation:
         descriptor = self._encode_submission(metadata, entry)
-        reservation = self._submit_records(
-            (entry,), (descriptor,),
-            None if reservation_bytes is None else (reservation_bytes,),
-            submit_oversized=True,
-        )
+        try:
+            reservation = self._submit_records(
+                (entry,), (descriptor,),
+                None if reservation_bytes is None else (reservation_bytes,),
+                submit_oversized=True,
+            )
+        except Exception:
+            self._discard((metadata,), (descriptor,))
+            raise
         if reservation is StepReservation.OVERSIZED:
             self._transport.submit_record_cpu_direct(output, entry)
         return reservation
@@ -458,13 +465,25 @@ class RecordRuntime(Generic[MetadataT]):
             return StepReservation.SKIPPED
         if self._transport.null_offload:
             return StepReservation.SKIPPED
-        descriptors = tuple(
-            self._encode_submission(item, entry)
-            for item, entry in zip(metadata_items, plan.entries)
-        )
-        return self._submit_records(
-            plan.entries, descriptors, reservation_bytes, submit_oversized=False,
-        )
+        descriptors = []
+        try:
+            for item, entry in zip(metadata_items, plan.entries):
+                descriptors.append(self._encode_submission(item, entry))
+            reservation = self._submit_records(
+                plan.entries, tuple(descriptors), reservation_bytes, submit_oversized=False,
+            )
+        except Exception:
+            self._discard(metadata_items, descriptors)
+            raise
+        if reservation is StepReservation.OVERSIZED:
+            # Nothing was published for an oversized replay.
+            self._discard(metadata_items, descriptors)
+        return reservation
+
+    def _discard(self, metadata: Sequence[MetadataT], descriptors: Sequence[Any]) -> None:
+        if self._discard_encoded is not None:
+            for item, descriptor in zip(metadata, descriptors):
+                self._discard_encoded(item, descriptor)
 
     def _encode_submission(self, metadata: MetadataT, entry: ProducerPlanEntry) -> Any:
         if self._native_encode is not None and not _hook_point._MONITORING_DEBUG:
@@ -473,6 +492,13 @@ class RecordRuntime(Generic[MetadataT]):
 
     def _submit_records(self, entries, descriptors, reservation_bytes, *, submit_oversized):
         items = self._reservation_items(entries, reservation_bytes)
+        if reservation_bytes is not None:
+            # _encode checked Python descriptors against the entry's bound;
+            # native packets are checked against the resolved bytes natively.
+            for descriptor, (size, _, entry) in zip(descriptors, items):
+                if size < entry.reservation_upper_bytes and isinstance(
+                        descriptor, RecordDescriptor):
+                    self._validate_resolved_slices(descriptor, size)
         return StepReservation(self._combined_submit(
             items, descriptors, submit_oversized=submit_oversized,
         ))
@@ -527,10 +553,14 @@ class RecordRuntime(Generic[MetadataT]):
                 f"producer output_id {entry.output_id} is not bound to this runtime"
             )
         descriptor = self._format.encode(metadata, entry)
-        self._validate_descriptor(descriptor, expected_output_id=entry.output_id)
-        if descriptor.rows and not descriptor.has_payload:
-            raise ValueError("producer RecordDescriptor must contain a PayloadSlice")
-        self._validate_payload_slices(descriptor, entry)
+        try:
+            self._validate_descriptor(descriptor, expected_output_id=entry.output_id)
+            if descriptor.rows and not descriptor.has_payload:
+                raise ValueError("producer RecordDescriptor must contain a PayloadSlice")
+            self._validate_payload_slices(descriptor, entry)
+        except Exception:
+            self._discard((metadata,), (descriptor,))
+            raise
         return descriptor
 
     def _validate_descriptor(
@@ -606,6 +636,25 @@ class RecordRuntime(Generic[MetadataT]):
                 end is not None and end > entry.reservation_upper_bytes
             ):
                 raise ValueError("PayloadSlice exceeds producer reservation bound")
+
+    @staticmethod
+    def _validate_resolved_slices(
+        descriptor: RecordDescriptor,
+        reservation_bytes: int,
+    ) -> None:
+        # A resolved reservation may be smaller than the entry's bound. Only
+        # host-side sizes are compared: a device row count that differs from
+        # the counts the slices were built from, or a slice ending in the
+        # reservation's alignment padding, is not caught here.
+        for row in descriptor.rows:
+            for payload in row:
+                if not isinstance(payload, PayloadSlice):
+                    continue
+                if payload.offset_bytes > reservation_bytes or (
+                    payload.nbytes is not None
+                    and payload.offset_bytes + payload.nbytes > reservation_bytes
+                ):
+                    raise ValueError("PayloadSlice exceeds producer reservation bound")
 
 
 def _require_identifier(value: str, label: str) -> None:

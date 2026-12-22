@@ -9,6 +9,8 @@
 //    payloads; with a pool, 1 MiB and larger payloads are pooled and smaller
 //    ones are not; a zero-byte payload is delivered; the bytes always equal
 //    the source.
+// 4. RecordP2PThread::stop() frees the pool's idle blocks; payloads the sink
+//    still holds keep their bytes and are freed, not cached, when released.
 //
 // Compiles the real p2p_thread.cpp and record_consumer.cpp against ATen (CPU
 // only).  The DrainThread is never started: its constructor is replaced
@@ -20,16 +22,21 @@
 #include <cstdint>
 #include <iostream>
 #include <memory>
+#include <mutex>
 #include <new>
 #include <string>
+#include <unordered_map>
 #include <vector>
 
-#include "ring/buffer_pool.h"
+#include <sys/mman.h>
+
 #include "ring/drain_thread.h"
 #include "ring/pooled_block.h"
 #include "ring/record_sink.h"
-// The test drives the private record processing entry point directly.
+// The test drives the private record processing entry point directly and
+// reads the pool's shared state, which outlives the pool.
 #define private public
+#include "ring/buffer_pool.h"
 #include "ring/p2p_thread.h"
 #undef private
 
@@ -202,12 +209,61 @@ void test_record_thread_uses_the_pool_only_when_enabled() {
     }
 }
 
+uint64_t idle_bytes(const ring::BufferPool::State& state) {
+    std::lock_guard<std::mutex> lk(state.mu);
+    return state.idle_bytes;
+}
+
+void test_record_thread_stop_frees_the_pool() {
+    ring::RingState state{};
+    ring::PinnedStaging staging;
+    ring::RingConfig cfg;
+    ring::DrainThread drain(state, staging, cfg);
+    auto sink = std::make_shared<CapturingSink>();
+    ring::RecordP2PThread p2p(drain, sink,
+                              ring::RecordFailurePolicy::kRaiseAtProducer, 64 * MiB);
+    std::vector<at::Tensor> sources;
+    std::vector<ring::DrainTask> tasks;
+    for (int i = 0; i < 16; ++i) {
+        sources.push_back(source(3 * MiB, i));
+        p2p.consumer().push_descriptor(one_row());
+        ring::DrainTask task;
+        task.tensor_total_bytes = 3 * MiB;
+        task.data_ptr1 = static_cast<uint8_t*>(sources.back().data_ptr());
+        task.data_len1 = 3 * MiB;
+        task.data_ptr2 = nullptr;
+        task.data_len2 = 0;
+        tasks.push_back(task);
+    }
+    p2p.process(tasks);
+    check(!p2p.consumer().failed(), "stop: no consumer failure");
+    check(sink->submitted.size() == sources.size(), "stop: every payload is delivered");
+    if (sink->submitted.size() != sources.size()) return;
+    // Observes the pool's shared state, which the outstanding payloads keep.
+    const std::shared_ptr<ring::BufferPool::State> pool_state = p2p.pool_->state_;
+    sink->submitted.erase(sink->submitted.begin());  // returned before stop
+    check(idle_bytes(*pool_state) == 4 * MiB, "stop: a returned block is idle before stop");
+
+    p2p.stop();
+    check(idle_bytes(*pool_state) == 0, "stop: the idle blocks are freed");
+    for (size_t i = 0; i < sink->submitted.size(); ++i)
+        check(at::equal(sink->submitted[i].payload, sources[i + 1]),
+              "stop: outstanding payload " + std::to_string(i) +
+                  " bytes equal the source");
+    for (auto& envelope : sink->submitted) {
+        envelope.payload = at::Tensor{};
+        check(idle_bytes(*pool_state) == 0,
+              "stop: a payload released after stop is freed, not cached");
+    }
+}
+
 }  // namespace
 
 int main() {
     test_default_settings_unchanged();
     test_record_settings();
     test_record_thread_uses_the_pool_only_when_enabled();
+    test_record_thread_stop_frees_the_pool();
     if (g_failures) {
         std::cerr << g_failures << " failure(s)\n";
         return 1;

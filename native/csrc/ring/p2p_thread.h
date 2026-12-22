@@ -197,7 +197,8 @@ private:
     // by stop().
     std::unique_ptr<CopyWorkers> copy_workers_;
     // Payload buffers, recycled by reference count (buffer_pool.h); null
-    // without a pool.  Payloads held by the sink may outlive it.
+    // without a pool, and after stop().  Payloads held by the sink may
+    // outlive it.
     std::unique_ptr<BufferPool> pool_;
     std::thread   thread_;
 

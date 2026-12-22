@@ -686,6 +686,9 @@ void RecordP2PThread::stop() {
     // The copy workers serve only the joined loop thread; join them too, so
     // a stopped engine that is still referenced keeps no idle workers.
     copy_workers_.reset();
+    // Likewise the payload pool: its idle blocks are freed now, and payloads
+    // the sink still holds free their blocks when their last reference drops.
+    pool_.reset();
 }
 
 void RecordP2PThread::loop() {

@@ -16,8 +16,8 @@
   ``RingEngine.request_flush()`` is refused on a ring with windows.
 * A resume that times out on a slow sink is a capture failure: the
   runtime's ``failure_policy`` decides, and windows stay suspended.
-* A boundary runs on the progress tensors' device when another device is
-  current.
+* A boundary, a pattern definition and a resume run on the progress
+  tensors' device when another device is current.
 * The boundary counter saturates instead of carrying into the version: a
   pattern that exhausts it returns to batched draining until a new pattern
   is defined, and an initial counter without room for one boundary is
@@ -534,6 +534,60 @@ def test_a_boundary_runs_on_the_progress_device_when_another_device_is_current()
                 run.runtime.advance_boundary()
         torch.cuda.synchronize(1)
         assert _progress(run) == (1, 8)
+    finally:
+        with torch.cuda.device(1):
+            run.close()
+
+
+@require_gpus(2)
+def test_a_pattern_is_defined_on_the_progress_device_when_another_device_is_current():
+    torch.zeros(1, device="cuda:0")  # device 0 has a context
+    with torch.cuda.device(1):
+        run = _Run(payload_bytes=1 << 20, windows=_windows())
+    try:
+        with torch.cuda.device(0):
+            assert run.runtime.define_d2h_window_pattern(
+                period=4, windows=[(0, 2)], initial_counter=5)
+            assert torch.cuda.current_device() == 0
+        torch.cuda.synchronize(0)
+        torch.cuda.synchronize(1)
+        assert _progress(run) == (1, 5)
+        with torch.cuda.device(1):
+            for _ in range(3):
+                run.runtime.advance_boundary()
+        torch.cuda.synchronize(1)
+        assert _progress(run) == (1, 8)
+    finally:
+        with torch.cuda.device(1):
+            run.close()
+
+
+@require_gpus(2)
+def test_a_resume_waits_for_the_progress_device_when_another_device_is_current():
+    torch.zeros(1, device="cuda:0")  # device 0 has a context
+    with torch.cuda.device(1):
+        run = _Run(payload_bytes=1 << 20, windows=_windows())
+    try:
+        with torch.cuda.device(1):
+            run.activate(period=4, windows=[(0, 2)])
+            run.runtime.set_d2h_window_suspended(True)
+            sources = [(torch.arange(KiB, dtype=torch.float32) + i).cuda()
+                       for i in range(2)]
+            run.emit(sources[0])
+            torch.cuda.synchronize(1)
+            torch.cuda._sleep(200_000_000)  # the second producer runs later
+            run.emit(sources[1])
+        ring = run.engine._ring_engine
+        with torch.cuda.device(0):
+            run.runtime.set_d2h_window_suspended(False)
+            assert torch.cuda.current_device() == 0
+        assert ring.d2h_window_suspended() is False
+        with torch.cuda.device(1):
+            run.engine.flush_and_wait(60.0)
+        assert len(run.target.copies) == len(sources)
+        for got, want in zip(run.target.copies, sources):
+            assert torch.equal(got.reshape(-1).view(torch.uint8),
+                               want.cpu().reshape(-1).view(torch.uint8))
     finally:
         with torch.cuda.device(1):
             run.close()

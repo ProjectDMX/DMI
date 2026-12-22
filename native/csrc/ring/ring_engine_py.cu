@@ -14,6 +14,7 @@
 #include "ring/toggle_registry.h"
 #include "ring/toggle_device.h"
 #include <ATen/cuda/CUDAContext.h>  // at::cuda::getCurrentCUDAStream
+#include <c10/cuda/CUDAGuard.h>
 #include <algorithm>
 #include <atomic>
 #include <chrono>
@@ -1535,7 +1536,15 @@ bool RingEnginePy::set_d2h_window_suspended(bool suspended, uint64_t timeout_ms)
     if (consumer.failed()) return true;
     if (drain.window_suspended() == suspended) return true;
     const auto deadline = record_flush_deadline(timeout_ms);
-    const auto stream = at::cuda::getCurrentCUDAStream().stream();
+    // Wait on the progress tensors' device's current stream.  One device
+    // query on the common path; the guard switches and restores only on a
+    // mismatch.
+    const auto device =
+        impl_->engine.d2h_window_progress_state().device_packed_progress.device();
+    std::optional<c10::cuda::CUDAGuard> device_guard;
+    if (c10::cuda::current_device() != device.index())
+        device_guard.emplace(device);
+    const auto stream = at::cuda::getCurrentCUDAStream(device.index()).stream();
     cudaStreamCaptureStatus capture_status;
     check_flush_cuda(cudaStreamIsCapturing(stream, &capture_status), "cudaStreamIsCapturing");
     if (capture_status != cudaStreamCaptureStatusNone)
@@ -1561,7 +1570,15 @@ bool RingEnginePy::define_d2h_window_pattern(
     uint64_t period,
     std::vector<ring::D2HWindowOffset> windows,
     std::optional<uint64_t> initial_counter) {
-    cudaStream_t stream = at::cuda::getCurrentCUDAStream().stream();
+    // Define on the progress tensors' device's current stream.  One device
+    // query on the common path; the guard switches and restores only on a
+    // mismatch.
+    const auto device =
+        impl_->engine.d2h_window_progress_state().device_packed_progress.device();
+    std::optional<c10::cuda::CUDAGuard> device_guard;
+    if (c10::cuda::current_device() != device.index())
+        device_guard.emplace(device);
+    cudaStream_t stream = at::cuda::getCurrentCUDAStream(device.index()).stream();
     return impl_->engine.define_d2h_window_pattern(
         period, std::move(windows), initial_counter, stream);
 }

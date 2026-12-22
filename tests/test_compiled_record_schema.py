@@ -271,13 +271,15 @@ class _NativeSliceFormat:
 
 class _EntryHookRuntime:
     """Emits each hook output eagerly; ``spec``/``output_id`` override the
-    hook's own for the next call."""
+    hook's own for the next call; ``reservation_bytes`` is the resolved size
+    passed with every call."""
 
     def __init__(self, runtime):
         self.runtime = runtime
         self.tag = None
         self.spec = None
         self.output_id = None
+        self.reservation_bytes = None
 
     def should_emit(self, hook):
         return True
@@ -289,7 +291,8 @@ class _EntryHookRuntime:
             output_id=self.output_id if self.output_id is not None else output_id,
             output_spec=self.spec or output_spec, output=output)
         self.spec = self.output_id = None
-        return self.runtime.emit_output(entry, self.tag, output)
+        return self.runtime.emit_output(
+            entry, self.tag, output, reservation_bytes=self.reservation_bytes)
 
 
 @pytest.mark.gpu
@@ -374,3 +377,78 @@ def test_native_packets_are_checked_at_the_hook_like_python_descriptors(
     rows = [row for line in (tmp_path / "rank_00000" / "events.jsonl").read_text().splitlines()
             for row in json.loads(line).get("rows", ())]
     assert [(row["tag"], row["shape"]) for row in rows] == [("before", [1, 4]), ("after", [1, 4])]
+
+
+class _FixedRowsFormat(_NativeSliceFormat):
+    """Two fixed 16-byte float32 rows per output, through either encoder."""
+
+    def encode(self, metadata, entry):
+        return RecordDescriptor("rows", tuple(
+            (metadata, 0, 0, PayloadSlice(offset_bytes=16 * row, nbytes=16,
+                                          dtype=entry.dtype, shape=(1, 4)))
+            for row in range(2)), output_id=entry.output_id)
+
+    def _bind_native_encoder(self, transport):
+        layout = transport._compile_record_layout("rows", (0,), 3)
+        return lambda metadata, entry: (layout, [0, 0], [
+            ((metadata,), 16 * row, 16, entry.dtype, [1, 4]) for row in range(2)],
+            entry.output_id)
+
+
+@pytest.mark.gpu
+@require_cuda()
+@require_native_backend()
+@pytest.mark.parametrize("debug", [False, True])
+def test_fixed_slices_are_checked_against_the_resolved_reservation(
+        tmp_path, monkeypatch, debug):
+    import json
+
+    from dmi.hooks import point as hook_point
+    from dmi.hooks.producer_plan import ProducerPlanEntry
+    from dmi.hooks.record import HookOutput, HookPointV1, HookSpecV1, TransportSpec
+    from dmi.api.v1 import MonitoringEngine, RingConfig, TransportType
+
+    monkeypatch.setattr(hook_point, "_MONITORING_DEBUG", debug)
+    fmt = _FixedRowsFormat()
+    sink = native._load_extension()._TestingRecordSink(fmt.schema, str(tmp_path), 0)
+    config = RingConfig()
+    config.task_ring_entries = 8
+    config.payload_ring_bytes = 4096
+    config.pinned_staging_bytes = 4096
+    engine = MonitoringEngine(model_id="resolved-slice-checks", ring_config=config)
+    try:
+        runtime = engine.create_record_runtime(fmt, record_sink=sink)
+        hook_runtime = _EntryHookRuntime(runtime)
+        spec = TransportSpec("x", transport_type=TransportType.PREFIX_STRIP,
+                             row_bytes=16, output_shape=(-1, 4))
+        hook = HookPointV1(HookSpecV1("h", (spec,)))
+        runtime.bind_hook(hook, hook_runtime=hook_runtime)
+        x = torch.arange(16, dtype=torch.float32, device="cuda").view(4, 4)
+
+        def emit(tag, reservation_bytes, rows):
+            hook_runtime.tag, hook_runtime.reservation_bytes = tag, reservation_bytes
+            hook(HookOutput(x, (torch.tensor([rows], dtype=torch.int64, device="cuda"),)))
+
+        runtime.begin_step()
+        # The entry admits all four rows (64 bytes); this call resolves to one.
+        with pytest.raises(ValueError, match="PayloadSlice exceeds producer reservation bound"):
+            emit("short", 16, 1)
+        templates = native._load_extension().RecordTemplates(runtime._transport._ring_engine)
+        schema = runtime._transport._compiled_record_schema
+        entry = ProducerPlanEntry.from_output(
+            output_id=hook._output_ids[0], output_spec=spec, output=HookOutput(x))
+        assert entry.reservation_upper_bytes == 64
+        packet = runtime._native_encode("template", entry)
+        with pytest.raises(ValueError, match="PayloadSlice exceeds producer reservation bound"):
+            templates.add_template(runtime._reservation_items((entry,), (16,)), (packet,),
+                                   schema, 0, 1)
+        assert templates.add_template(runtime._reservation_items((entry,), (32,)), (packet,),
+                                      schema, 0, 1) == 0
+        # Nothing was reserved for the refused output: capture continues.
+        emit("fits", 32, 2)
+        engine.flush_and_wait(10.0)
+    finally:
+        engine.close()
+    rows = [row for line in (tmp_path / "rank_00000" / "events.jsonl").read_text().splitlines()
+            for row in json.loads(line).get("rows", ())]
+    assert [(row["tag"], row["shape"]) for row in rows] == [("fits", [1, 4])] * 2

@@ -4,7 +4,8 @@
   are unchanged; the record settings round to 2 MiB, align to 2 MiB, pool
   only 1 MiB and larger, reuse returned blocks, honour the idle cap and throw
   on a failed allocation; RecordP2PThread pools payloads only when the cap is
-  set, and delivers the source bytes either way.
+  set, and delivers the source bytes either way; its stop() frees the idle
+  blocks, and payloads released after stop are freed, not cached.
 * The config field defaults to 0 (no pool) and reaches the record ring's P2P
   thread through the Python ``RingConfig`` (GPU end to end).
 """
