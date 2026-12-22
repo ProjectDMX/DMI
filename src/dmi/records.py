@@ -510,7 +510,7 @@ class RecordRuntime(Generic[MetadataT]):
         self,
         entries: Sequence[ProducerPlanEntry],
         reservation_bytes: Sequence[int] | None = None,
-    ) -> tuple[tuple[int, bool], ...]:
+    ) -> tuple[tuple[int, bool, ProducerPlanEntry], ...]:
         if reservation_bytes is not None:
             if len(entries) != len(reservation_bytes):
                 raise ValueError("resolved reservation count must match producer entries")

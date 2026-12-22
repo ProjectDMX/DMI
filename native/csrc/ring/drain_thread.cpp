@@ -540,14 +540,20 @@ void DrainThread::rethrow_drain_failure() {
 // ---------------------------------------------------------------------------
 void DrainThread::allow_flush_step(uint64_t records, cudaStream_t stream) {
     if (records == 0) return;
+    // A failed call also leaves the error as this thread's last CUDA error;
+    // it is consumed here, so the exception reports it and later GPU work on
+    // this thread does not fail with it.
     cudaEvent_t event = nullptr;
-    throw_cuda_failure(
-        "cudaEventCreateWithFlags",
-        cudaEventCreateWithFlags(
-            &event, cudaEventBlockingSync | cudaEventDisableTiming));
+    const cudaError_t created = cudaEventCreateWithFlags(
+        &event, cudaEventBlockingSync | cudaEventDisableTiming);
+    if (created != cudaSuccess) {
+        cudaGetLastError();
+        throw_cuda_failure("cudaEventCreateWithFlags", created);
+    }
     const cudaError_t recorded = cudaEventRecord(event, stream);
     if (recorded != cudaSuccess) {
         cudaEventDestroy(event);
+        cudaGetLastError();
         throw_cuda_failure("cudaEventRecord", recorded);
     }
     {

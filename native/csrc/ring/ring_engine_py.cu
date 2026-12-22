@@ -48,6 +48,9 @@ std::string describe(const std::exception_ptr& failure) {
 
 void check_flush_cuda(cudaError_t error, const char* operation) {
     if (error == cudaSuccess) return;
+    // Consume the failure as this thread's last CUDA error: the exception
+    // reports it, and later GPU work on this thread does not fail with it.
+    cudaGetLastError();
     throw std::runtime_error(
         std::string("record flush ") + operation + " failed: " +
         cudaGetErrorString(error));

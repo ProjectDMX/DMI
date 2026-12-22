@@ -318,7 +318,7 @@ EVENT_FAILURE_SHIM = ROOT / "tests" / "native" / "cuda_event_create_failure_shim
 
 
 def _failed_grant_then_retry() -> None:
-    """Run with the event-failure shim preloaded (see the test below)."""
+    """Run with the event-failure shim preloaded (see the tests below)."""
     import ctypes
 
     shim = ctypes.CDLL(os.environ["DMI_TEST_EVENT_FAILURE_SHIM"])
@@ -345,6 +345,7 @@ def _failed_grant_then_retry() -> None:
             raise AssertionError("a step began with the failed grant's records")
         r.runtime.allow_flush_step()  # the retry grants them
         assert r.target.wait_for(1) == [0], r.target.delivered()
+        _assert_gpu_work_runs()
         r.runtime.begin_step()
         r.emit(1)
         r.runtime.allow_flush_step()
@@ -354,7 +355,40 @@ def _failed_grant_then_retry() -> None:
     assert r.target.delivered() == [0, 1], r.target.delivered()
 
 
-def test_a_failed_grant_is_granted_by_its_retry(tmp_path):
+def _assert_gpu_work_runs() -> None:
+    """A handled CUDA failure must not surface in later, unrelated GPU work."""
+    assert torch.ones(4, device="cuda").add(1).sum().item() == 8.0
+
+
+def _failed_flush_then_retry() -> None:
+    """Run with the event-failure shim preloaded (see the tests below)."""
+    import ctypes
+
+    shim = ctypes.CDLL(os.environ["DMI_TEST_EVENT_FAILURE_SHIM"])
+    r = _GatedRing()
+    try:
+        r.runtime.begin_step()
+        r.emit(0)
+        torch.cuda.synchronize()
+        shim.dmi_test_fail_event_create(1)
+        try:
+            r.engine.flush_and_wait(timeout_s=30.0)
+        except RuntimeError as error:
+            assert "cudaEventCreateWithFlags" in str(error), error
+        else:
+            raise AssertionError("the flush did not fail")
+        shim.dmi_test_fail_event_create(0)
+        assert shim.dmi_test_failed_event_creates() == 1
+        _assert_gpu_work_runs()
+        r.engine.flush_and_wait(timeout_s=30.0)  # the retry delivers them
+        assert r.target.delivered() == [0], r.target.delivered()
+        r.runtime.allow_flush_step()  # its records are already delivered
+    finally:
+        r.close()
+    assert r.target.delivered() == [0], r.target.delivered()
+
+
+def _run_with_event_failure_shim(tmp_path, function: str) -> None:
     compiler = shutil.which("cc") or shutil.which("gcc")
     if compiler is None:
         pytest.skip("a C compiler is required to build the event-failure shim")
@@ -372,11 +406,19 @@ def test_a_failed_grant_is_granted_by_its_retry(tmp_path):
            "DMI_TEST_EVENT_FAILURE_SHIM": str(shim)}
     result = subprocess.run(
         [sys.executable, "-c",
-         "from tests.test_record_step_gated_drain_gpu import "
-         "_failed_grant_then_retry; _failed_grant_then_retry()"],
+         f"from tests.test_record_step_gated_drain_gpu import {function}; "
+         f"{function}()"],
         capture_output=True, text=True, check=False, env=env, cwd=ROOT,
         timeout=300)
     assert result.returncode == 0, result.stdout + result.stderr
+
+
+def test_a_failed_grant_is_granted_by_its_retry(tmp_path):
+    _run_with_event_failure_shim(tmp_path, "_failed_grant_then_retry")
+
+
+def test_a_failed_flush_is_completed_by_its_retry(tmp_path):
+    _run_with_event_failure_shim(tmp_path, "_failed_flush_then_retry")
 
 
 def test_disabling_capture_keeps_the_pending_grant(ring):
