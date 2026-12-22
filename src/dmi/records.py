@@ -380,9 +380,12 @@ class RecordRuntime(Generic[MetadataT]):
         the GPU passes an event recorded now on the current stream; it never
         flushes on its own. A step with no ring records (none emitted, or
         only oversized records, which bypass the ring) records no event.
-        Non-blocking. Beginning the next step while this step's ring records
-        are still ungranted raises. Records reserved before capture was
-        disabled are still granted: disabling stops new reservations only.
+        Non-blocking. A call that raises because its event cannot be
+        created or recorded grants nothing: its records stay pending, and
+        calling it again grants them. Beginning the next step while this
+        step's ring records are still ungranted raises. Records reserved
+        before capture was disabled are still granted: disabling stops new
+        reservations only.
         """
 
         self._transport.allow_flush_step()

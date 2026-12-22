@@ -710,6 +710,8 @@ previous call; the drain sleeps until a grant arrives, waits on its event
 granted records. Nothing synchronizes the forward's stream. A step without
 ring records (none emitted, or only oversized records, which take the forced
 flush and CPU-direct path as with the default policy) records no event.
+A call that raises (its event cannot be created or recorded) grants nothing:
+the records stay pending, and calling it again grants them.
 Beginning a step while the previous one still has ungranted ring records
 raises: those records would never be flushed. A forced flush (a reservation
 that does not fit, `flush_and_wait()`) works as with the default policy and

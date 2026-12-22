@@ -4,8 +4,9 @@ With ``RingConfig.drain_policy = "step_gated"`` the drain never flushes on its
 own. ``RecordRuntime.allow_flush_step()``, called once per step after the step's
 producers, records an event on the current stream and grants the drain the
 ring records reserved since the previous call; the drain waits on the event,
-then flushes them. Forced flushes (oversized records, ``flush_and_wait``) work
-as with the default policy.
+then flushes them. A grant that fails leaves its records pending for a retry.
+Forced flushes (oversized records, ``flush_and_wait``) work as with the default
+policy.
 
 Build: make -C native SM_ARCH=... PYTHON=...
 """
@@ -13,8 +14,13 @@ Build: make -C native SM_ARCH=... PYTHON=...
 from __future__ import annotations
 
 import json
+import os
+import shutil
+import subprocess
+import sys
 import threading
 import time
+from pathlib import Path
 
 import pytest
 import torch
@@ -305,6 +311,72 @@ def test_engine_builds_a_ring_only_on_use(policy):
             assert not engine._record_mode
     finally:
         engine.close()
+
+
+ROOT = Path(__file__).resolve().parents[1]
+EVENT_FAILURE_SHIM = ROOT / "tests" / "native" / "cuda_event_create_failure_shim.c"
+
+
+def _failed_grant_then_retry() -> None:
+    """Run with the event-failure shim preloaded (see the test below)."""
+    import ctypes
+
+    shim = ctypes.CDLL(os.environ["DMI_TEST_EVENT_FAILURE_SHIM"])
+    r = _GatedRing()
+    try:
+        r.runtime.begin_step()
+        r.emit(0)
+        torch.cuda.synchronize()
+        shim.dmi_test_fail_event_create(1)
+        try:
+            r.runtime.allow_flush_step()
+        except RuntimeError as error:
+            assert "cudaEventCreateWithFlags" in str(error), error
+        else:
+            raise AssertionError("the grant did not fail")
+        shim.dmi_test_fail_event_create(0)
+        assert shim.dmi_test_failed_event_creates() == 1
+        # The failed grant left its records pending.
+        try:
+            r.runtime.begin_step()
+        except RuntimeError as error:
+            assert "not granted by allow_flush_step" in str(error), error
+        else:
+            raise AssertionError("a step began with the failed grant's records")
+        r.runtime.allow_flush_step()  # the retry grants them
+        assert r.target.wait_for(1) == [0], r.target.delivered()
+        r.runtime.begin_step()
+        r.emit(1)
+        r.runtime.allow_flush_step()
+        assert r.target.wait_for(2) == [0, 1], r.target.delivered()
+    finally:
+        r.close()
+    assert r.target.delivered() == [0, 1], r.target.delivered()
+
+
+def test_a_failed_grant_is_granted_by_its_retry(tmp_path):
+    compiler = shutil.which("cc") or shutil.which("gcc")
+    if compiler is None:
+        pytest.skip("a C compiler is required to build the event-failure shim")
+    shim = tmp_path / "cuda_event_create_failure_shim.so"
+    built = subprocess.run(
+        [compiler, "-shared", "-fPIC", "-O0", str(EVENT_FAILURE_SHIM),
+         "-o", str(shim), "-ldl"],
+        capture_output=True, text=True, check=False)
+    if built.returncode != 0:
+        pytest.skip("cannot build the event-failure shim: " + built.stderr)
+    preload = " ".join(filter(None, [str(shim), os.environ.get("LD_PRELOAD")]))
+    pythonpath = os.pathsep.join(
+        filter(None, [str(ROOT), os.environ.get("PYTHONPATH")]))
+    env = {**os.environ, "LD_PRELOAD": preload, "PYTHONPATH": pythonpath,
+           "DMI_TEST_EVENT_FAILURE_SHIM": str(shim)}
+    result = subprocess.run(
+        [sys.executable, "-c",
+         "from tests.test_record_step_gated_drain_gpu import "
+         "_failed_grant_then_retry; _failed_grant_then_retry()"],
+        capture_output=True, text=True, check=False, env=env, cwd=ROOT,
+        timeout=300)
+    assert result.returncode == 0, result.stdout + result.stderr
 
 
 def test_disabling_capture_keeps_the_pending_grant(ring):

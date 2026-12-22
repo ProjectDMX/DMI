@@ -886,10 +886,12 @@ void RingEnginePy::allow_flush_step() {
             "'step_gated'");
     }
     const uint64_t records = impl_->gap_records;
-    impl_->gap_records = 0;
     if (records == 0) return;  // nothing entered the ring in this gap
     impl_->engine.drain_thread().allow_flush_step(
         records, at::cuda::getCurrentCUDAStream().stream());
+    // Cleared only once the grant is queued: a failed grant leaves the
+    // records pending, and a retry grants them.
+    impl_->gap_records = 0;
 }
 
 RecordCaptureStatus RingEnginePy::record_capture_status() const {
