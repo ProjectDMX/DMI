@@ -9,6 +9,7 @@
 #include <cstdint>
 #include <functional>
 #include <memory>
+#include <optional>
 #include <string>
 #include <utility>
 #include <vector>
@@ -17,6 +18,8 @@
 #include "ring/tensor_meta.h"   // TensorMeta, TensorMetaFifo
 #include "ring/record_descriptor.h"
 #include "ring/record_failure_policy.h"
+#include "ring/d2h_window_config.h"
+#include "ring/d2h_window_mode.h"
 
 // Forward-declare ATen and the generic sink so this plain interface does not
 // expose their implementation headers.
@@ -32,6 +35,8 @@ namespace ring_py {
 struct RingConfig {
     uint32_t task_ring_entries          = 1024;
     uint64_t payload_ring_bytes         = 256ULL * 1024 * 1024;
+    // Block count for producer copies above 32 MiB (0 = not set).
+    uint32_t producer_large_blocks      = 0;
     uint64_t pinned_staging_bytes       = 0;
     uint64_t drain_poll_timeout_us      = 100;
     // Drain flush thresholds
@@ -45,6 +50,11 @@ struct RingConfig {
     // Idle bytes the P2P thread's pageable buffer pool retains (0 = no pool:
     // exact-size buffers, no size-class rounding).
     uint64_t p2p_pool_cap_bytes         = 256ULL * 1024 * 1024;
+    // Idle bytes the record path's payload pool retains (0 = no pool).
+    uint64_t record_pool_cap_bytes      = 0;
+    // Record staging copy threads / smallest parallel record (0 = not set).
+    uint64_t record_p2p_copy_threads    = 0;
+    uint64_t record_p2p_copy_parallel_min_bytes = 0;
     // Batch handoff for packed steps: with a batch consumer (BatchQueue),
     // each hook's whole tensor and a segments table are handed over once.
     bool     batch_submit               = false;
@@ -55,6 +65,7 @@ struct RingConfig {
     // timeout) or "step_gated" (record rings only: flush what
     // allow_flush_step() grants; see ring::RingConfig::drain_step_gated).
     std::string drain_policy            = "autonomous";
+    ring::RecurringD2HWindowConfig recurring_d2h_windows;
 };
 
 // How a record ring treats a sink that refuses or stalls.  Fixed for the
@@ -308,6 +319,7 @@ public:
     // Nonblocking hint: flush the tasks already reserved as soon as they are
     // published, whatever the flush thresholds say.  Returns false when
     // nothing is reserved beyond the drain tail.
+    // Refused on a ring with recurring D2H windows.
     bool request_flush();
 
     // Pre-forward capacity check + conditional flush.
@@ -536,6 +548,19 @@ public:
     // query whether a graph's applied version is current.
     void _test_force_apply_error(int code);
     bool _test_applied_current(uint64_t graph) const;
+    bool define_d2h_window_pattern(
+        uint64_t period,
+        std::vector<ring::D2HWindowOffset> windows,
+        std::optional<uint64_t> initial_counter = std::nullopt);
+    bool recurring_d2h_windows_enabled() const;
+    // False: the resume timed out on the record sink; the capture failure is
+    // latched and windows stay suspended.
+    bool set_d2h_window_suspended(bool suspended, uint64_t timeout_ms = 600000);
+    bool d2h_window_suspended() const;
+    at::Tensor d2h_window_device_progress_tensor() const;
+    at::Tensor d2h_window_cpu_visible_progress_tensor() const;
+    uint8_t d2h_window_progress_kind() const;
+    ring::D2HWindowRuntimeSnapshot d2h_window_runtime_snapshot() const;
 
 private:
     struct Impl;

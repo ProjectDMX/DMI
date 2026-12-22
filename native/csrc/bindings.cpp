@@ -8,6 +8,7 @@
 #include <pybind11/pybind11.h>
 #include <pybind11/numpy.h>
 #include <pybind11/stl.h>
+#include <algorithm>
 #include <chrono>
 #include <climits>
 #include <memory>
@@ -22,10 +23,12 @@ namespace py = pybind11;
 #include "dmx_host_engine.h"
 #ifndef DMI_HOST_ONLY
 #include "clickhouse_record_sink.h"
+#include "testing_record_sink.h"
 #include "reference_python_capture_sink.h"
 #include "ring/batch_queue.h"
 #include "ring/capture_lease.h"
 #include "ring/drop_notice.h"
+#include "ring/ring_config.h"
 #include "ring/ring_engine_py.h"
 #include "ring/ring_torch_op.h"
 #include "ring/slice_queue.h"
@@ -110,6 +113,246 @@ dmx_host::RecordValue CopyLiteralRecordValue(
 }
 
 #ifndef DMI_HOST_ONLY
+// Each configured transport owns its validated schema. Descriptors copy their
+// actual cells; no queued record borrows from this handle or a Python schema.
+struct CompiledRecordSchema {
+  explicit CompiledRecordSchema(const py::handle& schema_py)
+      : schema(CopyRecordSchema(schema_py)) {}
+
+  const dmx_host::RecordSchema schema;
+  // The RecordRuntime's live set of bound output ids (shared, not copied);
+  // unset when no native encoder submits through this schema.
+  py::object bound_output_ids;
+};
+
+// Internal column-role binding. Integrations supply the meanings and current
+// values; the transport never interprets model/rank/sample coordinates.
+struct CompiledRecordLayout {
+  std::shared_ptr<CompiledRecordSchema> owner;
+  dmx_host::RecordLayout layout;
+  std::vector<size_t> varying;
+  std::vector<size_t> common;
+  size_t payload;
+  ring::PayloadMaterialization materialization;
+
+  CompiledRecordLayout(std::shared_ptr<CompiledRecordSchema> schema,
+                       const std::string& name,
+                       const std::vector<size_t>& varying_columns,
+                       size_t payload_column)
+      : owner(std::move(schema)),
+        layout(dmx_host::FindRecordLayout(owner->schema, name)),
+        varying(varying_columns), payload(payload_column) {
+    const size_t width = layout.columns.size();
+    if (payload >= width) throw py::value_error("payload column out of range");
+    std::vector<bool> used(width, false);
+    used[payload] = true;
+    for (size_t col : varying) {
+      if (col >= width || used[col])
+        throw py::value_error("invalid or repeated varying column");
+      used[col] = true;
+    }
+    for (size_t col = 0; col < width; ++col) {
+      if (col != payload && layout.columns[col].type == dmx_host::RecordCellType::TENSOR)
+        throw py::value_error("columnar layout requires exactly one payload column");
+      if (!used[col]) common.push_back(col);
+    }
+    switch (layout.columns[payload].type) {
+      case dmx_host::RecordCellType::TENSOR:
+        materialization = ring::PayloadMaterialization::TENSOR; break;
+      case dmx_host::RecordCellType::FLOAT64:
+        materialization = ring::PayloadMaterialization::FLOAT_SCALAR; break;
+      case dmx_host::RecordCellType::INT64:
+        materialization = ring::PayloadMaterialization::INT_SCALAR; break;
+      default: throw py::value_error("unsupported payload column type");
+    }
+  }
+};
+
+ring::EncodedRecordCell CopyLiteralCell(const py::handle& value,
+                                       dmx_host::RecordCellType type) {
+  return std::visit([](auto&& item) -> ring::EncodedRecordCell {
+    using T = std::decay_t<decltype(item)>;
+    if constexpr (std::is_same_v<T, at::Tensor>) {
+      throw py::type_error("literal tensor cells are not supported");
+    } else {
+      return std::forward<decltype(item)>(item);
+    }
+  }, CopyLiteralRecordValue(value, type));
+}
+
+PyObject* InternedName(const char* name) {
+  PyObject* interned = PyUnicode_InternFromString(name);
+  if (interned == nullptr) throw py::error_already_set();
+  return interned;  // Kept for the process lifetime.
+}
+
+py::object EntryAttr(const py::handle& entry, PyObject* name) {
+  PyObject* value = PyObject_GetAttr(entry.ptr(), name);
+  if (value == nullptr) throw py::error_already_set();
+  return py::reinterpret_steal<py::object>(value);
+}
+
+int64_t AsInt64(PyObject* value) {
+  const long long out = PyLong_AsLongLong(value);
+  if (out == -1 && PyErr_Occurred()) throw py::error_already_set();
+  return out;
+}
+
+// What a native packet is checked against: the producer entry submitted with
+// it, the bytes resolved for this reservation and the runtime's bound output
+// ids, as RecordRuntime checks a Python descriptor. Read once per packet;
+// each row then costs integer comparisons only.
+struct ColumnarEntryBounds {
+  uint64_t upper_bytes = 0;
+  int32_t dtype = -1;
+  py::handle entry;  // Borrowed; read only to report a dtype mismatch.
+};
+
+ColumnarEntryBounds CheckColumnarEntry(const py::tuple& packet,
+                                       const CompiledRecordLayout& bound,
+                                       const CompiledRecordSchema& compiled,
+                                       const py::handle& entry, uint64_t reservation_bytes,
+                                       bool has_rows) {
+  static PyObject* const kOutputId = InternedName("output_id");
+  static PyObject* const kStorage = InternedName("storage");
+  static PyObject* const kDtype = InternedName("dtype");
+  static PyObject* const kUpper = InternedName("reservation_upper_bytes");
+  const py::object output_id = EntryAttr(entry, kOutputId);
+  if (compiled.bound_output_ids) {
+    const int contains = PySet_Contains(compiled.bound_output_ids.ptr(), output_id.ptr());
+    if (contains < 0) throw py::error_already_set();
+    if (contains == 0)
+      throw py::value_error("producer output_id " + py::str(output_id).cast<std::string>() +
+                            " is not bound to this runtime");
+  }
+  PyObject* const packet_id = PyTuple_GET_ITEM(packet.ptr(), 3);
+  if (packet_id == Py_None || AsInt64(packet_id) != AsInt64(output_id.ptr()))
+    throw py::value_error(
+        "RecordDescriptor.output_id does not match its producer: expected " +
+        py::repr(output_id).cast<std::string>() + ", got " +
+        py::repr(packet_id).cast<std::string>());
+  ColumnarEntryBounds out;
+  if (!has_rows) return out;
+  if (AsInt64(EntryAttr(entry, kStorage).ptr()) != static_cast<int64_t>(bound.materialization))
+    throw py::value_error("PayloadSlice storage does not match its producer plan entry");
+  const py::object upper = EntryAttr(entry, kUpper);
+  out.upper_bytes = PyLong_AsUnsignedLongLong(upper.ptr());
+  if (out.upper_bytes == static_cast<uint64_t>(-1) && PyErr_Occurred())
+    throw py::error_already_set();
+  // A resolved reservation may be smaller than the entry's bound. Only
+  // host-side sizes are compared: a device row count that differs from the
+  // counts the slices were built from, or a slice ending in the
+  // reservation's alignment padding, is not caught here.
+  out.upper_bytes = std::min(out.upper_bytes, reservation_bytes);
+  out.dtype = static_cast<int32_t>(EntryAttr(entry, kDtype).cast<at::ScalarType>());
+  out.entry = entry;
+  return out;
+}
+
+void CheckColumnarSlice(const ring::PayloadSlice& slice,
+                        const ColumnarEntryBounds& entry,
+                        const py::sequence& row, bool& open_ended) {
+  if (slice.dtype != entry.dtype)
+    throw py::value_error("PayloadSlice dtype changed: expected " +
+                          py::str(entry.entry.attr("dtype")).cast<std::string>() +
+                          ", got " + py::str(row[3]).cast<std::string>());
+  if (!slice.length_bytes) {
+    if (open_ended)
+      throw py::value_error(
+          "at most one PayloadSlice may consume the remaining actual payload");
+    open_ended = true;
+  }
+  if (slice.offset_bytes > entry.upper_bytes ||
+      (slice.length_bytes &&
+       *slice.length_bytes > entry.upper_bytes - slice.offset_bytes))
+    throw py::value_error("PayloadSlice exceeds producer reservation bound");
+}
+
+// Packet: (bound layout, common values, rows, output id). Each row contains
+// (varying values, byte offset, byte length or None, dtype, logical shape).
+// No Python object is retained by the resulting owned native descriptor.
+// With a producer entry (RecordRuntime's reservation item), the packet is
+// also checked against it, its reservation bytes and the runtime's bound
+// output ids.
+ring::RecordDescriptor CopyColumnarRecord(const py::tuple& packet,
+                                         const dmx_host::RecordSchema& schema,
+                                         const CompiledRecordSchema* compiled = nullptr,
+                                         const py::handle& entry = py::handle(),
+                                         uint64_t reservation_bytes =
+                                             std::numeric_limits<uint64_t>::max()) {
+  const auto& bound = packet[0].cast<const CompiledRecordLayout&>();
+  if (&schema != &bound.owner->schema) {
+    const auto& target = dmx_host::FindRecordLayout(schema, bound.layout.name);
+    if (target.columns.size() != bound.layout.columns.size())
+      throw py::value_error("columnar descriptor schema mismatch");
+    for (size_t i = 0; i < target.columns.size(); ++i) {
+      if (target.columns[i].name != bound.layout.columns[i].name ||
+          target.columns[i].type != bound.layout.columns[i].type)
+        throw py::value_error("columnar descriptor schema mismatch");
+    }
+  }
+  if (!packet[3].is_none() && packet[3].cast<int64_t>() < 0)
+    throw py::value_error("output_id must be non-negative");
+  const auto common = packet[1].cast<py::sequence>();
+  const auto rows = packet[2].cast<py::sequence>();
+  if (py::len(common) != bound.common.size())
+    throw py::value_error("columnar common width mismatch");
+  const bool checked = compiled != nullptr && entry.ptr() != nullptr;
+  ColumnarEntryBounds limits;
+  if (checked)
+    limits = CheckColumnarEntry(packet, bound, *compiled, entry, reservation_bytes,
+                                py::len(rows) != 0);
+  bool open_ended = false;
+  ring::EncodedRecordRow base;
+  base.cells.resize(bound.layout.columns.size());
+  // An empty descriptor remains an empty descriptor, not a dropped task.
+  // Match the generic encoder: it does not validate absent row cells.
+  if (py::len(rows)) {
+    for (size_t i = 0; i < bound.common.size(); ++i) {
+      const size_t col = bound.common[i];
+      base.cells[col] = CopyLiteralCell(common[i], bound.layout.columns[col].type);
+    }
+  }
+  ring::RecordDescriptor out;
+  out.layout = bound.layout.name;
+  out.rows.reserve(py::len(rows));
+  for (py::handle item : rows) {
+    const auto row = py::cast<py::sequence>(item);
+    if (py::len(row) != 5) throw py::value_error("invalid columnar row");
+    const auto values = row[0].cast<py::sequence>();
+    if (py::len(values) != bound.varying.size())
+      throw py::value_error("columnar varying width mismatch");
+    auto encoded = base;
+    for (size_t i = 0; i < bound.varying.size(); ++i) {
+      const size_t col = bound.varying[i];
+      encoded.cells[col] = CopyLiteralCell(values[i], bound.layout.columns[col].type);
+    }
+    ring::PayloadSlice slice;
+    slice.offset_bytes = row[1].cast<uint64_t>();
+    if (!row[2].is_none()) slice.length_bytes = row[2].cast<uint64_t>();
+    if (row[3].is_none()) throw py::value_error("PayloadSlice dtype is required");
+    slice.dtype = static_cast<int32_t>(row[3].cast<at::ScalarType>());
+    if (checked) CheckColumnarSlice(slice, limits, row, open_ended);
+    slice.materialization = bound.materialization;
+    slice.logical_shape = row[4].cast<std::vector<int64_t>>();
+    if (bound.materialization != ring::PayloadMaterialization::TENSOR &&
+        !slice.logical_shape.empty())
+      throw py::value_error("scalar PayloadSlice must not declare a shape");
+    for (size_t i = 0; i < slice.logical_shape.size(); ++i) {
+      if (slice.logical_shape[i] < -1)
+        throw py::value_error("invalid payload dimension");
+      if (slice.logical_shape[i] == -1) {
+        if (slice.inferred_dynamic_dim >= 0)
+          throw py::value_error("PayloadSlice supports at most one dynamic dimension");
+        slice.inferred_dynamic_dim = static_cast<int32_t>(i);
+      }
+    }
+    encoded.cells[bound.payload] = std::move(slice);
+    out.rows.push_back(std::move(encoded));
+  }
+  return out;
+}
+
 ring::PayloadMaterialization ParsePayloadMaterialization(
     const py::handle& slice_py, dmx_host::RecordCellType column_type) {
   const int storage = py::cast<int>(slice_py.attr("storage"));
@@ -191,7 +434,15 @@ const char* RecordFailurePolicyName(ring::RecordFailurePolicy policy) {
 
 ring::RecordDescriptor CopyRecordDescriptor(
     const py::handle& descriptor_py,
-    const dmx_host::RecordSchema& schema) {
+    const dmx_host::RecordSchema& schema,
+    const CompiledRecordSchema* compiled = nullptr,
+    const py::handle& entry = py::handle(),
+    uint64_t reservation_bytes = std::numeric_limits<uint64_t>::max()) {
+  if (py::isinstance<py::tuple>(descriptor_py)) {
+    auto packet = py::reinterpret_borrow<py::tuple>(descriptor_py);
+    if (py::len(packet) == 4 && py::isinstance<CompiledRecordLayout>(packet[0]))
+      return CopyColumnarRecord(packet, schema, compiled, entry, reservation_bytes);
+  }
   ring::RecordDescriptor descriptor;
   descriptor.layout = py::cast<std::string>(descriptor_py.attr("layout"));
   const auto& layout = dmx_host::FindRecordLayout(schema, descriptor.layout);
@@ -255,13 +506,41 @@ ring::RecordDescriptor CopyRecordDescriptor(
   return descriptor;
 }
 
+// Reservation items are (bytes, reclaim) or, from RecordRuntime,
+// (bytes, reclaim, producer entry); the entry checks a native packet.
+struct ReservationItems {
+  std::vector<std::pair<uint64_t, bool>> items;
+  std::vector<py::object> entries;  // Null when an item carries no entry.
+};
+
+ReservationItems ParseReservationItems(const py::sequence& items_py) {
+  ReservationItems out;
+  const size_t count = py::len(items_py);
+  out.items.reserve(count);
+  out.entries.reserve(count);
+  for (size_t i = 0; i < count; ++i) {
+    const py::object item_py = items_py[i];
+    const auto item = py::reinterpret_borrow<py::sequence>(item_py);
+    const size_t width = py::len(item);
+    if (width != 2 && width != 3)
+      throw py::value_error("reservation item must be (bytes, reclaim[, entry])");
+    out.items.emplace_back(item[0].cast<uint64_t>(), item[1].cast<bool>());
+    out.entries.push_back(width == 3 ? py::object(item[2]) : py::object());
+  }
+  return out;
+}
+
 std::vector<ring::RecordDescriptor> CopyRecordDescriptors(
     const py::handle& descriptors_py,
-    const py::handle& schema_py) {
-  const auto schema = CopyRecordSchema(schema_py);
+    const CompiledRecordSchema& compiled,
+    const ReservationItems& items) {
   std::vector<ring::RecordDescriptor> descriptors;
+  size_t i = 0;
   for (const py::handle descriptor_py : descriptors_py) {
-    descriptors.push_back(CopyRecordDescriptor(descriptor_py, schema));
+    descriptors.push_back(CopyRecordDescriptor(
+        descriptor_py, compiled.schema, &compiled, items.entries.at(i),
+        items.items.at(i).first));
+    ++i;
   }
   return descriptors;
 }
@@ -400,10 +679,118 @@ HookRowsPtr parse_hook_rows(py::handle rows_obj,
 }
 #endif
 
+#ifndef DMI_HOST_ONLY
+// Record descriptor templates, submitted with their batch ids replaced.
+// A template is only valid for outputs with the reservation bytes, shapes
+// and dtypes it was registered with; submit does not check them.
+class RecordTemplates {
+ public:
+  explicit RecordTemplates(std::shared_ptr<ring_py::RingEnginePy> engine)
+      : engine_(std::move(engine)) {}
+
+  // Descriptor template for one microbatch: parsed once, then each submit
+  // patches only the batch and microbatch id cells.
+  int add_template(py::sequence items_py,
+                   py::sequence descriptors, const CompiledRecordSchema& schema,
+                   size_t batch_index, size_t microbatch_index) {
+    auto items = ParseReservationItems(items_py);
+    if (items.items.size() != py::len(descriptors))
+      throw py::value_error("template reservation/descriptor count mismatch");
+    Template t{std::move(items.items), {}, {}};
+    size_t index = 0;
+    for (const py::handle item : descriptors) {
+      const auto packet = py::reinterpret_borrow<py::tuple>(item);
+      const auto& bound = packet[0].cast<const CompiledRecordLayout&>();
+      if (batch_index >= bound.common.size() || microbatch_index >= bound.common.size())
+        throw py::value_error("template id index outside the common columns");
+      t.descriptors.push_back(CopyColumnarRecord(packet, schema.schema, &schema,
+                                                 items.entries[index],
+                                                 t.items[index].first));
+      ++index;
+      t.columns.emplace_back(bound.common[batch_index], bound.common[microbatch_index]);
+    }
+    templates_.push_back(std::move(t));
+    return static_cast<int>(templates_.size()) - 1;
+  }
+
+  int submit(int template_id, int64_t batch, int64_t microbatch) {
+    const auto& t = templates_.at(template_id);
+    // Copy what the reservation reads: without the GIL another thread may
+    // add or clear templates and invalidate t.
+    auto items = t.items;
+    auto descriptors = t.descriptors;
+    for (size_t d = 0; d < descriptors.size(); ++d) {
+      for (auto& row : descriptors[d].rows) {
+        SetId(row.cells.at(t.columns[d].first), batch);
+        SetId(row.cells.at(t.columns[d].second), microbatch);
+      }
+    }
+    py::gil_scoped_release release;
+    const int result = engine_->reserve_record(items);
+    if (result != ring_py::RingEnginePy::STEP_OVERSIZED)
+      engine_->push_record_descriptors(std::move(descriptors));
+    return result;
+  }
+
+  // Drops every template; earlier ids become invalid and ids restart at 0.
+  void clear_templates() { templates_.clear(); }
+
+ private:
+  struct Template {
+    std::vector<std::pair<uint64_t, bool>> items;
+    std::vector<ring::RecordDescriptor> descriptors;
+    std::vector<std::pair<size_t, size_t>> columns;
+  };
+  // Keep the cell's encoded integer width (Int32 or Int64 column).
+  static void SetId(ring::EncodedRecordCell& cell, int64_t value) {
+    if (auto* v = std::get_if<int64_t>(&cell)) { *v = value; return; }
+    if (auto* v = std::get_if<int32_t>(&cell)) {
+      if (value < std::numeric_limits<int32_t>::min() ||
+          value > std::numeric_limits<int32_t>::max())
+        throw py::value_error("record INT32 value is out of range");
+      *v = static_cast<int32_t>(value);
+      return;
+    }
+    throw std::runtime_error("template id cell is not an integer");
+  }
+  std::shared_ptr<ring_py::RingEnginePy> engine_;
+  std::vector<Template> templates_;
+};
+#endif
+
 }  // namespace
 
 PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
 #ifndef DMI_HOST_ONLY
+  py::class_<RecordTemplates>(m, "RecordTemplates")
+      .def(py::init<std::shared_ptr<ring_py::RingEnginePy>>(), py::arg("engine"))
+      .def("add_template", &RecordTemplates::add_template, py::arg("items"),
+           py::arg("descriptors"), py::arg("schema"), py::arg("batch_index"),
+           py::arg("microbatch_index"))
+      .def("submit", &RecordTemplates::submit, py::arg("template_id"),
+           py::arg("batch"), py::arg("microbatch"))
+      .def("clear_templates", &RecordTemplates::clear_templates);
+#endif
+
+#ifndef DMI_HOST_ONLY
+  m.attr("PAYLOAD_ALIGN") = ring::PAYLOAD_ALIGN;
+  py::class_<CompiledRecordSchema, std::shared_ptr<CompiledRecordSchema>>(m, "_CompiledRecordSchema");
+  m.def("_compile_record_schema", [](py::object schema) {
+    return std::make_shared<CompiledRecordSchema>(schema);
+  }, py::arg("schema"));
+  py::class_<CompiledRecordLayout>(m, "_CompiledRecordLayout");
+  // RecordRuntime shares its bound output-id set so that native packets are
+  // checked against it at conversion, before any reservation.
+  m.def("_bind_record_output_ids", [](CompiledRecordSchema& schema, py::set output_ids) {
+    schema.bound_output_ids = std::move(output_ids);
+  }, py::arg("schema"), py::arg("output_ids"));
+  m.def("_compile_record_layout", [](std::shared_ptr<CompiledRecordSchema> schema,
+                                   const std::string& layout,
+                                   const std::vector<size_t>& varying,
+                                   size_t payload) {
+    return std::make_unique<CompiledRecordLayout>(std::move(schema), layout, varying, payload);
+  });
+
   // ---- Hook definitions (native ABI table; mirrored by dmi/hooks/catalog.py) ----
   // Expose as list of (id, act_name, short_name, per_layer, group, tp_sharded,
   //                     shape_class, pp_stage) tuples — all ints except act_name/short_name.
@@ -978,11 +1365,56 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
       .def_readonly("pageable_copy_calls", &ring_py::RingFlushStats::pageable_copy_calls)
       .def_readonly("pageable_copy_ns", &ring_py::RingFlushStats::pageable_copy_ns)
       .def_readonly("pageable_copy_bytes", &ring_py::RingFlushStats::pageable_copy_bytes);
+  py::enum_<ring::D2HWindowProgressKind>(m, "D2HWindowProgressKind")
+      .value("PACKED_VERSION_COUNTER",
+             ring::D2HWindowProgressKind::PACKED_VERSION_COUNTER);
+  py::enum_<ring::D2HWindowGrantPolicyKind>(m, "D2HWindowGrantPolicyKind")
+      .value("BINARY_ADAPTIVE",
+             ring::D2HWindowGrantPolicyKind::BINARY_ADAPTIVE);
+  py::class_<ring::RecurringD2HWindowConfig>(m, "RecurringD2HWindowConfig")
+      .def(py::init<>())
+      .def_readwrite("enabled", &ring::RecurringD2HWindowConfig::enabled)
+      .def_readwrite("fallback_entry_threshold",
+                     &ring::RecurringD2HWindowConfig::fallback_entry_threshold)
+      .def_readwrite("progress", &ring::RecurringD2HWindowConfig::progress)
+      .def_readwrite("grant_policy",
+                     &ring::RecurringD2HWindowConfig::grant_policy)
+      .def_readwrite(
+          "minimum_record_probe_retry_interval_occurrences",
+          &ring::RecurringD2HWindowConfig::
+              minimum_record_probe_retry_interval_occurrences)
+      .def_readwrite(
+          "timing_revalidation_retry_interval_occurrences",
+          &ring::RecurringD2HWindowConfig::
+              timing_revalidation_retry_interval_occurrences)
+      .def_readwrite(
+          "capacity_flush_fallback_threshold",
+          &ring::RecurringD2HWindowConfig::capacity_flush_fallback_threshold)
+      .def_readwrite(
+          "capacity_flush_count_reset_interval_periods",
+          &ring::RecurringD2HWindowConfig::
+              capacity_flush_count_reset_interval_periods)
+      .def_readwrite("debug_enabled",
+                     &ring::RecurringD2HWindowConfig::debug_enabled);
+  py::enum_<ring::D2HWindowMode>(m, "D2HWindowMode")
+      .value("DISABLED", ring::D2HWindowMode::DISABLED)
+      .value("ENABLED_NO_PATTERN", ring::D2HWindowMode::ENABLED_NO_PATTERN)
+      .value("ENABLED_ACTIVE", ring::D2HWindowMode::ENABLED_ACTIVE)
+      .value("ENABLED_FALLBACK", ring::D2HWindowMode::ENABLED_FALLBACK);
+  py::class_<ring::D2HWindowRuntimeSnapshot>(m, "D2HWindowRuntimeSnapshot")
+      .def_readonly("mode", &ring::D2HWindowRuntimeSnapshot::mode)
+      .def_readonly(
+          "capacity_forced_flush_count",
+          &ring::D2HWindowRuntimeSnapshot::capacity_forced_flush_count)
+      .def_readonly(
+          "capacity_flush_fallback_threshold",
+          &ring::D2HWindowRuntimeSnapshot::capacity_flush_fallback_threshold);
 
   py::class_<ring_py::RingConfig>(m, "RingConfig")
       .def(py::init<>())
       .def_readwrite("task_ring_entries",         &ring_py::RingConfig::task_ring_entries)
       .def_readwrite("payload_ring_bytes",        &ring_py::RingConfig::payload_ring_bytes)
+      .def_readwrite("producer_large_blocks",     &ring_py::RingConfig::producer_large_blocks)
       .def_readwrite("pinned_staging_bytes",      &ring_py::RingConfig::pinned_staging_bytes)
       .def_readwrite("drain_poll_timeout_us",     &ring_py::RingConfig::drain_poll_timeout_us)
       .def_readwrite("drain_flush_task_ratio",     &ring_py::RingConfig::drain_flush_task_ratio)
@@ -992,10 +1424,16 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
       .def_readwrite("drain_flush_timeout_us",     &ring_py::RingConfig::drain_flush_timeout_us)
       .def_readwrite("clone_slices",              &ring_py::RingConfig::clone_slices)
       .def_readwrite("p2p_pool_cap_bytes",        &ring_py::RingConfig::p2p_pool_cap_bytes)
+      .def_readwrite("record_pool_cap_bytes",     &ring_py::RingConfig::record_pool_cap_bytes)
+      .def_readwrite("record_p2p_copy_threads",   &ring_py::RingConfig::record_p2p_copy_threads)
+      .def_readwrite("record_p2p_copy_parallel_min_bytes",
+                     &ring_py::RingConfig::record_p2p_copy_parallel_min_bytes)
       .def_readwrite("batch_submit",              &ring_py::RingConfig::batch_submit)
       .def_readwrite("insert_queue_max_bytes",    &ring_py::RingConfig::insert_queue_max_bytes)
       .def_readwrite("insert_queue_max_items",    &ring_py::RingConfig::insert_queue_max_items)
-      .def_readwrite("drain_policy",              &ring_py::RingConfig::drain_policy);
+      .def_readwrite("drain_policy",              &ring_py::RingConfig::drain_policy)
+      .def_readwrite("recurring_d2h_windows",
+                     &ring_py::RingConfig::recurring_d2h_windows);
 
   // Production sinks remain native-only.  The explicitly named reference
   // bridge below is opt-in and intentionally pays the Python GIL/copy cost.
@@ -1016,6 +1454,33 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
              return MakeClickHouseRecordSink(std::move(host));
            }),
            py::arg("host_engine"));
+  // Test-only: not exported by dmi.transport.native.
+  py::class_<dmx_host::TestingRecordSink, ring::RecordSink,
+             std::shared_ptr<dmx_host::TestingRecordSink>>(m, "_TestingRecordSink")
+      .def(py::init([](py::object schema, std::string base_folder, int64_t rank) {
+          auto copied = CopyRecordSchema(schema);
+          py::gil_scoped_release release;
+          return std::make_shared<dmx_host::TestingRecordSink>(
+              std::move(copied), std::move(base_folder), rank);
+      }), py::arg("schema"), py::arg("base_folder"), py::arg("rank"))
+      .def("submit", [](dmx_host::TestingRecordSink& self, py::object descriptor, at::Tensor payload) {
+          auto copied = CopyRecordDescriptor(descriptor, self.schema());
+          py::gil_scoped_release release;
+          self.submit({std::move(copied), std::move(payload)});
+      }, py::arg("descriptor"), py::arg("payload"))
+      .def("flush_and_wait", [](dmx_host::TestingRecordSink& self, double timeout_s) {
+          if (!std::isfinite(timeout_s) || timeout_s < 0.0)
+              throw std::invalid_argument("timeout_s must be finite and non-negative");
+          const double milliseconds = std::ceil(timeout_s * 1000.0);
+          if (milliseconds >= static_cast<double>(std::numeric_limits<int64_t>::max()))
+              throw std::invalid_argument("timeout_s exceeds the representable duration");
+          return self.flush_and_wait(ring::RecordSink::Duration(
+              static_cast<int64_t>(milliseconds)));
+      }, py::arg("timeout_s") = 600.0,
+           py::call_guard<py::gil_scoped_release>())
+      .def("close", &dmx_host::TestingRecordSink::close,
+           py::call_guard<py::gil_scoped_release>())
+      .def("rethrow_if_failed", &dmx_host::TestingRecordSink::rethrow_if_failed);
   py::class_<dmi_capture::ReferencePythonCaptureSink, ring::RecordSink,
              std::shared_ptr<dmi_capture::ReferencePythonCaptureSink>>(
       m, "ReferencePythonCaptureSink")
@@ -1187,10 +1652,6 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
            py::arg("num_hooks"),
            py::arg("reserve") = true,
            py::call_guard<py::gil_scoped_release>())
-      .def("reserve_record",
-           &ring_py::RingEnginePy::reserve_record,
-           py::arg("reservation_items"),
-           py::call_guard<py::gil_scoped_release>())
       .def("begin_record_step", &ring_py::RingEnginePy::begin_record_step)
       .def("allow_flush_step", &ring_py::RingEnginePy::allow_flush_step)
       .def("capture_status",
@@ -1212,14 +1673,22 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
              out["max_step_wait_ns"] = status.max_step_wait_ns;
              return out;
            })
-      .def("push_record_descriptors",
-           [](ring_py::RingEnginePy& self, py::sequence descriptors,
-              py::object schema) {
-             auto encoded = CopyRecordDescriptors(descriptors, schema);
+      .def("reserve_and_submit_records",
+           [](ring_py::RingEnginePy& self, py::sequence items_py,
+              py::sequence descriptors, const CompiledRecordSchema& schema,
+              bool submit_oversized) {
+             const auto items = ParseReservationItems(items_py);
+             if (items.items.size() != py::len(descriptors))
+               throw py::value_error("reservation/descriptor count mismatch");
+             auto encoded = CopyRecordDescriptors(descriptors, schema, items);
+             // Conversion must finish before reservation can change ring state.
              py::gil_scoped_release release;
-             self.push_record_descriptors(std::move(encoded));
-           },
-           py::arg("descriptors"), py::arg("schema"))
+             const int result = self.reserve_record(items.items);
+             if (result != ring_py::RingEnginePy::STEP_OVERSIZED || submit_oversized)
+               self.push_record_descriptors(std::move(encoded));
+             return result;
+           }, py::arg("reservation_items"), py::arg("descriptors"),
+           py::arg("schema"), py::arg("submit_oversized"))
       .def("submit_record_cpu_direct",
            [](ring_py::RingEnginePy& self, at::Tensor cpu_tensor,
               uint64_t tensor_bytes) {
@@ -1265,6 +1734,37 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
       .def("staging_cap", &ring_py::RingEnginePy::staging_cap)
       .def("task_cap",    &ring_py::RingEnginePy::task_cap)
       .def("payload_tensor", &ring_py::RingEnginePy::payload_tensor)
+      .def("define_d2h_window_pattern",
+           [](ring_py::RingEnginePy& self,
+              uint64_t period,
+              const std::vector<std::pair<uint64_t, uint64_t>>& windows,
+              std::optional<uint64_t> initial_counter) {
+             std::vector<ring::D2HWindowOffset> offsets;
+             offsets.reserve(windows.size());
+             for (const auto& window : windows) {
+               offsets.push_back({window.first, window.second});
+             }
+             py::gil_scoped_release release;
+             return self.define_d2h_window_pattern(
+                 period, std::move(offsets), initial_counter);
+           },
+           py::arg("period"),
+           py::arg("windows"),
+           py::arg("initial_counter") = std::nullopt)
+      .def("_recurring_d2h_windows_enabled",
+           &ring_py::RingEnginePy::recurring_d2h_windows_enabled)
+      .def("set_d2h_window_suspended", &ring_py::RingEnginePy::set_d2h_window_suspended,
+           py::arg("suspended"), py::arg("timeout_ms") = 600000,
+           py::call_guard<py::gil_scoped_release>())
+      .def("d2h_window_suspended", &ring_py::RingEnginePy::d2h_window_suspended)
+      .def("_d2h_window_device_progress_tensor",
+           &ring_py::RingEnginePy::d2h_window_device_progress_tensor)
+      .def("_d2h_window_cpu_visible_progress_tensor",
+           &ring_py::RingEnginePy::d2h_window_cpu_visible_progress_tensor)
+      .def("_d2h_window_progress_kind",
+           &ring_py::RingEnginePy::d2h_window_progress_kind)
+      .def("d2h_window_runtime_snapshot",
+           &ring_py::RingEnginePy::d2h_window_runtime_snapshot)
       // Safety-net surface (eager only).  available_capacity(),
       // available_task_slots() and reserve_one() are CPU-only and fast --
       // no GIL release needed.

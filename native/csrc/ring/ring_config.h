@@ -4,6 +4,7 @@
 // re-capturing the CUDA graph (Milestone 5 constraint).
 
 #pragma once
+#include "d2h_window_config.h"
 #include <cstdint>
 
 namespace ring {
@@ -53,6 +54,11 @@ struct RingConfig {
     // Pinned staging ring size. 0 = default to payload_ring_bytes.
     uint64_t pinned_staging_bytes = 0;
 
+    // Block count for producer copies above 32 MiB (static, prefix and
+    // chunked producers).  0 (default) = not set: DMI_PRODUCER_LARGE_BLOCKS,
+    // else the proportional grid.  At most 2^31 - 1.
+    uint32_t producer_large_blocks = 0;
+
     // Drain thread poll timeout in microseconds.  Must be > 0.
     uint64_t drain_poll_timeout_us = 100;
 
@@ -80,6 +86,19 @@ struct RingConfig {
     // step gets an exact-size at::empty buffer (no size-class rounding).
     uint64_t p2p_pool_cap_bytes = 256ULL * 1024 * 1024;
 
+    // Record rings: idle bytes the record payload pool retains.  0 (default)
+    // disables it: every record payload is an exact-size at::empty.  With a
+    // pool, payloads of at least 1 MiB use blocks rounded to 2 MiB, 2 MiB-
+    // aligned with huge-page advice; a failed allocation fails the record.
+    uint64_t record_pool_cap_bytes = 0;
+
+    // Record rings: threads copying one record from staging to pageable
+    // memory, and the smallest record split across them.  0 (default) = not
+    // set: DMI_P2P_COPY_THREADS / DMI_P2P_COPY_PARALLEL_MIN_BYTES, else 1
+    // thread / 8 MiB.
+    uint64_t record_p2p_copy_threads = 0;
+    uint64_t record_p2p_copy_parallel_min_bytes = 0;
+
     // Batch handoff: with a batch consumer (BatchQueue), packed (flattened)
     // steps hand each hook's whole tensor and a segments table to the
     // consumer once, instead of one slice per request.
@@ -89,6 +108,8 @@ struct RingConfig {
     // P2p thread blocks on submit_direct() when queue is full.
     uint64_t insert_queue_max_bytes = 4096ULL * 1024 * 1024;  // 4 GiB
     uint64_t insert_queue_max_items = 65536;
+
+    RecurringD2HWindowConfig recurring_d2h_windows;
 
     // Effective staging capacity (resolved at init time).
     // If pinned_staging_bytes == 0, defaults to payload_ring_bytes.

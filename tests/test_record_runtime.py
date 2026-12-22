@@ -2,19 +2,23 @@
 
 from __future__ import annotations
 
+from dataclasses import replace
+
 import pytest
 import torch
 
 from dmi.adapters.base import StepReservation
+from dmi.hooks import point as _hook_point, set_monitoring_debug
 from dmi.hooks.record import (
     HookOutput,
     HookPointV1,
     HookSpecV1,
+    OutputSizingMode,
     OutputStorage,
     TransportSpec,
     TransportType,
 )
-from dmi.hooks.producer_plan import ProducerPlan, ProducerPlanBuilder
+from dmi.hooks.producer_plan import ProducerPlan, ProducerPlanBuilder, ProducerPlanEntry
 from dmi.records import (
     PayloadSlice,
     RecordCellType,
@@ -28,9 +32,16 @@ from dmi.records import (
 pytestmark = pytest.mark.cpu
 
 
+@pytest.fixture
+def monitoring_debug(monkeypatch):
+    monkeypatch.setattr(_hook_point, "_MONITORING_DEBUG", False)
+    return set_monitoring_debug
+
+
 class _Transport:
     def __init__(self, result=StepReservation.RESERVED):
         self.result = result
+        self.d2h_pattern_result = True
         self.events = []
         self.payload = torch.empty(0, dtype=torch.uint8)
         self.null_offload = False
@@ -42,13 +53,12 @@ class _Transport:
     def configure_record_schema(self, schema):
         self.schema = schema
 
-    def reserve_record(self, items):
+    def reserve_and_submit_records(self, items, descriptors, *, submit_oversized):
         self.events.append(("reserve", tuple(items)))
         self.pending_tasks += len(items)
+        if submit_oversized or StepReservation(int(self.result)) is not StepReservation.OVERSIZED:
+            self.events.append(("descriptors", tuple(descriptors)))
         return int(self.result)
-
-    def push_record_descriptors(self, descriptors):
-        self.events.append(("descriptors", tuple(descriptors)))
 
     def submit_record_cpu_direct(self, output, entry):
         self.events.append(("direct", output, entry))
@@ -57,6 +67,13 @@ class _Transport:
         self.events.append(("flush", timeout_s))
         if self.pending_tasks:
             raise TimeoutError("unmatched reserved record tasks")
+
+    def define_d2h_window_pattern(self, **kwargs):
+        self.events.append(("define_d2h_window_pattern", kwargs))
+        return self.d2h_pattern_result
+
+    def advance_boundary(self):
+        self.events.append(("advance_boundary",))
 
 class _Format:
     def __init__(self, layout_name="tensor_rows"):
@@ -96,6 +113,73 @@ class _EmptyFormat(_Format):
             (),
             output_id=entry.output_id,
         )
+
+
+def test_reclaim_dtype_size_does_not_allocate_after_warmup(monkeypatch):
+    runtime = RecordRuntime(_Transport(), _Format())
+    entry = ProducerPlanBuilder().record_output(
+        output_id=1 << 16, output_spec=TransportSpec("x"),
+        output=HookOutput(torch.empty(3, dtype=torch.float32)),
+    )
+    assert not runtime._needs_reclaim(entry)
+
+    def forbidden(*args, **kwargs):
+        raise AssertionError("reclaim allocated a scalar tensor after warmup")
+
+    monkeypatch.setattr(torch, "empty", forbidden)
+    for count in (3, 16, 2):
+        assert not runtime._needs_reclaim(replace(
+            entry, input_shape=(count,), output_shape=(count,),
+            reservation_upper_bytes=count * entry.element_size))
+
+
+def test_resolved_packed_reservations_do_not_mutate_the_entry(monitoring_debug):
+    monitoring_debug(False)
+    transport = _Transport()
+    runtime = RecordRuntime(transport, _Format())
+    hook = HookPointV1(HookSpecV1("hook", (TransportSpec(
+        "packed", transport_type=TransportType.SEQ_PREFIX_PACK,
+        feature_bytes=1024, output_shape=(-1, 512)),)))
+    runtime.bind_hook(hook, hook_runtime=_HookRuntime())
+    output = HookOutput(torch.empty(1024, 2, 512, dtype=torch.bfloat16))
+    entry = ProducerPlanBuilder().record_output(
+        output_id=hook._output_ids[0],
+        output_spec=hook.spec.outputs[0],
+        output=output,
+    )
+    original = entry.reservation_upper_bytes
+    for size in (393216, 786432, 0):
+        runtime._emit_prepared_output(entry, str(size), output, reservation_bytes=size)
+    assert [event[1] for event in transport.events if event[0] == "reserve"] == [
+        ((393216, True, entry),), ((786432, True, entry),), ((0, True, entry),)]
+    assert entry.reservation_upper_bytes == original == 2097152
+    assert [event[1][0].rows[0][0] for event in transport.events
+            if event[0] == "descriptors"] == ["393216", "786432", "0"]
+    with pytest.raises(ValueError, match="exceeds producer"):
+        runtime._emit_prepared_output(entry, "bad", output, reservation_bytes=original + 16)
+    with pytest.raises(ValueError, match="aligned"):
+        runtime._emit_prepared_output(entry, "bad", output, reservation_bytes=1)
+
+
+def test_only_owned_prepared_entry_skips_duplicate_validation(monkeypatch, monitoring_debug):
+    runtime = RecordRuntime(_Transport(), _Format())
+    hook = HookPointV1(HookSpecV1("hook", (TransportSpec("x"),)))
+    runtime.bind_hook(hook, hook_runtime=_HookRuntime())
+    output = HookOutput(torch.ones(4))
+    entry = ProducerPlanBuilder().record_output(
+        output_id=hook._output_ids[0], output_spec=hook.spec.outputs[0], output=output)
+
+    def forbidden(*args):
+        raise AssertionError("entry check")
+
+    monkeypatch.setattr(runtime, "_validate_entry_output", forbidden)
+    monitoring_debug(False)
+    runtime._emit_prepared_output(entry, "ok", output, reservation_bytes=16)
+    with pytest.raises(AssertionError, match="entry check"):
+        runtime.emit_output(entry, "public", output)
+    monitoring_debug(True)
+    with pytest.raises(AssertionError, match="entry check"):
+        runtime._emit_prepared_output(entry, "debug", output, reservation_bytes=16)
 
 
 class _PayloadFreeProducerFormat:
@@ -151,7 +235,7 @@ def test_eager_descriptor_is_published_after_reservation_before_producer():
     result = runtime.emit_output(entry, "batch-7", output)
 
     assert result is StepReservation.RESERVED
-    assert transport.events[0] == ("reserve", ((16, False),))
+    assert transport.events[0] == ("reserve", ((16, False, entry),))
     assert transport.events[1][0] == "descriptors"
     assert len(transport.events) == 2
 
@@ -176,9 +260,25 @@ def test_replay_encodes_complete_batch_before_descriptor_publication():
     result = runtime.prepare_replay(ProducerPlan((entry,)), ("fresh",))
 
     assert result is StepReservation.RESERVED
-    assert transport.events[0] == ("reserve", ((16, False),))
+    assert transport.events[0] == ("reserve", ((16, False, entry),))
     descriptor = transport.events[1][1][0]
     assert descriptor.rows[0][0] == "fresh"
+
+
+def test_runtime_sized_entry_emits_eagerly_but_cannot_be_replayed():
+    transport = _Transport()
+    runtime = RecordRuntime(transport, _Format())
+    spec = TransportSpec("out", sizing_mode=OutputSizingMode.RUNTIME_SIZED)
+    hook = HookPointV1(HookSpecV1("hook", (spec,)))
+    runtime.bind_hook(hook, hook_runtime=_HookRuntime())
+    output = HookOutput(torch.arange(4, dtype=torch.float32))
+    entry = ProducerPlanEntry.from_output(
+        output_id=hook._output_ids[0], output_spec=spec, output=output)
+
+    assert runtime.emit_output(entry, "eager", output) is StepReservation.RESERVED
+    with pytest.raises(ValueError, match="RUNTIME_SIZED"):
+        runtime.prepare_replay(ProducerPlan((entry,)), ("replay",))
+    assert [event[0] for event in transport.events] == ["reserve", "descriptors"]
 
 
 def test_capture_disabled_skips_eager_and_replay_until_reenabled():
@@ -213,7 +313,7 @@ def test_replay_publishes_one_empty_descriptor_per_producer_occurrence():
     assert result is StepReservation.RESERVED
     assert transport.events[0] == (
         "reserve",
-        ((16, False), (16, False)),
+        ((16, False, entry), (16, False, entry)),
     )
     descriptors = transport.events[1][1]
     assert len(descriptors) == 2
@@ -254,7 +354,44 @@ def test_dynamic_producer_is_individually_marked_for_reclaim():
 
     runtime.emit_output(entry, "dynamic", output)
 
-    assert transport.events[0] == ("reserve", ((64, True),))
+    assert transport.events[0] == ("reserve", ((64, True, entry),))
+
+
+def test_d2h_window_operations_delegate_without_exposing_transport_state():
+    runtime, transport, _output, _entry = _runtime_and_entry()
+
+    accepted = runtime.define_d2h_window_pattern(
+        period=12,
+        windows=((1, 3), (8, 10)),
+        initial_counter=7,
+    )
+    runtime.advance_boundary()
+
+    assert accepted is True
+    assert transport.events == [
+        (
+            "define_d2h_window_pattern",
+            {
+                "period": 12,
+                "windows": ((1, 3), (8, 10)),
+                "initial_counter": 7,
+            },
+        ),
+        ("advance_boundary",),
+    ]
+
+
+def test_d2h_window_definition_returns_terminal_fallback_state():
+    runtime, transport, _output, _entry = _runtime_and_entry()
+    transport.d2h_pattern_result = False
+
+    accepted = runtime.define_d2h_window_pattern(
+        period=12,
+        windows=((1, 3), (8, 10)),
+        initial_counter=7,
+    )
+
+    assert accepted is False
 
 
 def test_two_independent_formats_do_not_share_schema_or_output_registry():
@@ -427,7 +564,7 @@ def test_two_open_payload_slices_are_refused():
     )
 
     assert runtime.emit_output(entry, "one-open", output) is StepReservation.RESERVED
-    assert transport.events[0] == ("reserve", ((16, False),))
+    assert transport.events[0] == ("reserve", ((16, False, entry),))
 
 
 def test_payload_slice_storage_must_match_producer_entry():
@@ -510,7 +647,45 @@ def test_bounded_payload_slice_may_not_exceed_the_reservation():
     # must still reach the ring.
     runtime, transport, output, entry = _emit(0, 16)
     assert runtime.emit_output(entry, "bounded", output) is StepReservation.RESERVED
-    assert transport.events[0] == ("reserve", ((16, False),))
+    assert transport.events[0] == ("reserve", ((16, False, entry),))
+
+
+def test_fixed_payload_slices_may_not_exceed_the_resolved_reservation():
+    # Two fixed 16-byte rows of a (4, 4) float32 prefix-strip output: the
+    # entry admits 64 bytes, but a call resolved to one row reserves 16.
+    class _TwoRowFormat(_CellFormat):
+        def encode(self, metadata, entry):
+            return RecordDescriptor(
+                "cell_rows",
+                tuple((f"{metadata}-{row}", PayloadSlice(
+                    offset_bytes=16 * row, nbytes=16, dtype=entry.dtype, shape=(1, 4)))
+                    for row in range(2)),
+                output_id=entry.output_id,
+            )
+
+    transport = _Transport()
+    runtime = RecordRuntime(transport, _TwoRowFormat(
+        (RecordColumn("tag", RecordCellType.STRING), _tensor_column("payload")), None))
+    hook = HookPointV1(HookSpecV1("hook", (TransportSpec(
+        "rows", transport_type=TransportType.PREFIX_STRIP, row_bytes=16,
+        output_shape=(-1, 4)),)))
+    runtime.bind_hook(hook, hook_runtime=_HookRuntime())
+    output = HookOutput(torch.zeros(4, 4))
+    entry = ProducerPlanBuilder().record_output(
+        output_id=hook._output_ids[0], output_spec=hook.spec.outputs[0], output=output)
+    assert entry.reservation_upper_bytes == 64
+
+    with pytest.raises(ValueError, match="PayloadSlice exceeds producer reservation bound"):
+        runtime.emit_output(entry, "eager", output, reservation_bytes=16)
+    with pytest.raises(ValueError, match="PayloadSlice exceeds producer reservation bound"):
+        runtime.prepare_replay(ProducerPlan((entry,)), ("replay",), reservation_bytes=(16,))
+    assert transport.events == []
+
+    assert runtime.emit_output(
+        entry, "eager", output, reservation_bytes=32) is StepReservation.RESERVED
+    assert runtime.emit_output(entry, "upper", output) is StepReservation.RESERVED
+    assert [event[1] for event in transport.events if event[0] == "reserve"] == [
+        ((32, True, entry),), ((64, True, entry),)]
 
 
 def _cell_runtime(column, value):
@@ -630,7 +805,7 @@ def test_int64_array_cell_requires_a_tuple_of_in_range_ints():
     )
 
     assert runtime.emit_output(entry, "in-range", output) is StepReservation.RESERVED
-    assert transport.events[0] == ("reserve", ((16, False),))
+    assert transport.events[0] == ("reserve", ((16, False, entry),))
 
 
 def test_tensor_column_requires_tensor_storage_slice():
@@ -691,7 +866,7 @@ def test_device_gated_identity_output_is_reserved_with_reclaim():
     # it the drain thread never registers the pending task reclaim.  An
     # otherwise identical ungated output reserves (16, False) instead.
     assert result is StepReservation.RESERVED
-    assert transport.events[0] == ("reserve", ((16, True),))
+    assert transport.events[0] == ("reserve", ((16, True, entry),))
 
 
 def test_replay_metadata_count_must_match_plan_entries():
@@ -738,3 +913,165 @@ def test_producer_input_shape_drift_is_refused_before_reservation():
         runtime.emit_output(entry, "batch-7", drifted)
 
     assert transport.events == []
+
+
+class _DiscardingFormat(_Format):
+    """Records every encoded and discarded descriptor.
+
+    Metadata ``"refuse"`` raises inside ``encode``; metadata ``"oversized"``
+    encodes a slice the runtime refuses after ``encode`` returned.
+    """
+
+    def __init__(self):
+        super().__init__()
+        self.encoded = []
+        self.discarded = []
+
+    def encode(self, metadata, entry):
+        if metadata == "refuse":
+            raise ValueError("format refused the metadata")
+        nbytes = entry.reservation_upper_bytes + 16 if metadata == "oversized" else None
+        descriptor = RecordDescriptor(
+            "tensor_rows",
+            ((str(metadata), PayloadSlice(nbytes=nbytes, dtype=entry.dtype,
+                                          shape=entry.output_shape)),),
+            output_id=entry.output_id,
+        )
+        self.encoded.append((metadata, descriptor))
+        return descriptor
+
+    def _discard_encoded(self, metadata, descriptor):
+        self.discarded.append((metadata, descriptor))
+
+
+class _NativeDiscardingFormat(_DiscardingFormat):
+    def _bind_native_encoder(self, transport):
+        def encode_native(metadata, entry):
+            packet = ("native", metadata, entry.output_id)
+            self.encoded.append((metadata, packet))
+            return packet
+
+        return encode_native
+
+
+class _RefusingTransport(_Transport):
+    """Native conversion checks raise from the combined submit call."""
+
+    def _bind_record_output_ids(self, output_ids):
+        self.bound_output_ids = output_ids
+
+    def reserve_and_submit_records(self, items, descriptors, *, submit_oversized):
+        raise ValueError("PayloadSlice exceeds producer reservation bound")
+
+
+def test_descriptor_refused_after_encode_is_discarded_once(monitoring_debug):
+    record_format = _DiscardingFormat()
+    runtime, transport, output, entry = _runtime_and_entry(record_format=record_format)
+
+    with pytest.raises(ValueError, match="exceeds producer reservation bound"):
+        runtime.emit_output(entry, "oversized", output)
+
+    assert record_format.discarded == record_format.encoded
+    assert len(record_format.discarded) == 1
+    assert transport.events == []
+
+
+def test_reservation_refused_after_encode_is_discarded_once(monitoring_debug):
+    monitoring_debug(False)
+    record_format = _DiscardingFormat()
+    runtime, transport, output, entry = _runtime_and_entry(record_format=record_format)
+
+    with pytest.raises(ValueError, match="aligned"):
+        runtime._emit_prepared_output(entry, "unaligned", output, reservation_bytes=1)
+
+    assert record_format.discarded == record_format.encoded
+    assert len(record_format.discarded) == 1
+    assert transport.events == []
+
+
+@pytest.mark.parametrize("replay", [False, True])
+def test_native_conversion_error_discards_the_encoded_packets(monitoring_debug, replay):
+    monitoring_debug(False)
+    record_format = _NativeDiscardingFormat()
+    transport = _RefusingTransport()
+    runtime = RecordRuntime(transport, record_format)
+    hook = HookPointV1(HookSpecV1("hook", (TransportSpec("out"),)))
+    runtime.bind_hook(hook, hook_runtime=_HookRuntime())
+    output = HookOutput(torch.arange(4, dtype=torch.float32))
+    entry = ProducerPlanBuilder().record_output(
+        output_id=hook._output_ids[0], output_spec=hook.spec.outputs[0], output=output)
+
+    with pytest.raises(ValueError, match="exceeds producer reservation bound"):
+        if replay:
+            runtime.prepare_replay(ProducerPlan((entry, entry)), ("a", "b"))
+        else:
+            runtime.emit_output(entry, "a", output)
+
+    assert record_format.discarded == record_format.encoded
+    assert [packet for _, packet in record_format.discarded] == [
+        ("native", name, entry.output_id) for name in (("a", "b") if replay else ("a",))
+    ]
+
+
+def test_oversized_replay_discards_every_descriptor():
+    record_format = _DiscardingFormat()
+    runtime, transport, _output, entry = _runtime_and_entry(
+        reservation=StepReservation.OVERSIZED, record_format=record_format)
+
+    result = runtime.prepare_replay(ProducerPlan((entry, entry)), ("a", "b"))
+
+    assert result is StepReservation.OVERSIZED
+    assert record_format.discarded == record_format.encoded
+    assert [metadata for metadata, _ in record_format.discarded] == ["a", "b"]
+    assert [event[0] for event in transport.events] == ["reserve"]
+
+
+@pytest.mark.parametrize(("failing", "discarded"), [
+    ("refuse", ["a"]),
+    ("oversized", ["a", "oversized"]),
+])
+def test_replay_encode_failure_discards_descriptors_already_encoded(failing, discarded):
+    record_format = _DiscardingFormat()
+    runtime, transport, _output, entry = _runtime_and_entry(record_format=record_format)
+
+    with pytest.raises(ValueError):
+        runtime.prepare_replay(ProducerPlan((entry, entry, entry)), ("a", failing, "c"))
+
+    assert sorted(metadata for metadata, _ in record_format.discarded) == discarded
+    assert sorted(record_format.discarded, key=lambda item: item[0]) == sorted(
+        record_format.encoded, key=lambda item: item[0])
+    assert transport.events == []
+
+
+@pytest.mark.parametrize("reservation", [
+    StepReservation.RESERVED, StepReservation.SKIPPED, StepReservation.OVERSIZED,
+])
+def test_scheduled_descriptors_are_not_discarded(reservation):
+    record_format = _DiscardingFormat()
+    runtime, transport, output, entry = _runtime_and_entry(
+        reservation=reservation, record_format=record_format)
+
+    assert runtime.emit_output(entry, "eager", output) is reservation
+    if reservation is not StepReservation.OVERSIZED:
+        assert runtime.prepare_replay(ProducerPlan((entry,)), ("replay",)) is reservation
+
+    assert record_format.discarded == []
+    assert record_format.encoded
+
+
+def test_format_without_discard_hook_keeps_errors_and_results():
+    runtime, transport, output, entry = _runtime_and_entry(
+        reservation=StepReservation.OVERSIZED)
+    assert runtime.prepare_replay(ProducerPlan((entry,)), ("replay",)) is (
+        StepReservation.OVERSIZED)
+
+    refusing = _RefusingTransport()
+    runtime = RecordRuntime(refusing, _Format())
+    hook = HookPointV1(HookSpecV1("hook", (TransportSpec("out"),)))
+    runtime.bind_hook(hook, hook_runtime=_HookRuntime())
+    entry = ProducerPlanBuilder().record_output(
+        output_id=hook._output_ids[0], output_spec=hook.spec.outputs[0], output=output)
+    with pytest.raises(ValueError, match="exceeds producer reservation bound"):
+        runtime.emit_output(entry, "eager", output)
+    with pytest.raises(ValueError, match="exceeds producer reservation bound"):
+        runtime.prepare_replay(ProducerPlan((entry,)), ("replay",))

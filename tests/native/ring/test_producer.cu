@@ -587,6 +587,84 @@ static void test_record_sequence_and_segmented_pack() {
     CUDA_CHECK(cudaFree(device));
 }
 
+// Host reference of the segmented pack: segments clamped to [0, input_rows],
+// rows concatenated in segment order, at most input_rows rows in total.
+static std::vector<uint8_t> segmented_reference(
+        const std::vector<uint8_t>& source, uint64_t feature_bytes,
+        const std::vector<int64_t>& starts, const std::vector<int64_t>& ends) {
+    const int64_t input_rows = static_cast<int64_t>(source.size() / feature_bytes);
+    std::vector<uint8_t> out;
+    for (size_t i = 0; i < starts.size(); ++i) {
+        int64_t start = std::max<int64_t>(starts[i], 0);
+        int64_t end = std::max(ends[i], start);
+        start = std::min(start, input_rows);
+        end = std::min(end, input_rows);
+        out.insert(out.end(), source.begin() + start * feature_bytes,
+                   source.begin() + end * feature_bytes);
+    }
+    out.resize(std::min<uint64_t>(out.size(), input_rows * feature_bytes));
+    return out;
+}
+
+static void test_segmented_pack_matches_reference() {
+    // Segment tables that fit in shared memory (<= 1024) and that do not
+    // (row walk); every store width; unaligned source and destination; a
+    // destination that wraps the ring; clamped, empty and overlapping segments.
+    constexpr uint64_t payload_cap = 64 * 1024;
+    constexpr int64_t input_rows = 3000;
+    struct Placement { uint64_t source_offset; uint64_t head; };
+    const Placement placements[] = {
+        {0, 0}, {0, 4}, {0, 8}, {4, 0}, {1, 0},
+        {0, payload_cap - 1008}, {0, payload_cap - 1003}};
+    uint64_t lcg = 12345;
+    auto next = [&lcg](uint64_t bound) {
+        lcg = lcg * 6364136223846793005ull + 1442695040888963407ull;
+        return (lcg >> 33) % bound;
+    };
+    for (uint32_t segment_count : {1u, 7u, 1024u, 1025u, 1500u}) {
+        for (uint64_t feature_bytes : {16u, 8u, 4u, 12u, 3u}) {
+            std::vector<int64_t> starts(segment_count), ends(segment_count);
+            for (uint32_t i = 0; i < segment_count; ++i) {
+                const int64_t start = static_cast<int64_t>(next(input_rows + 40)) - 20;
+                starts[i] = start;
+                ends[i] = start + static_cast<int64_t>(next(4)) - 1;  // incl. reversed
+            }
+            if (segment_count == 7) {
+                // Overlapping segments whose rows exceed input_rows in total.
+                for (uint32_t i = 0; i < 7; ++i) { starts[i] = 0; ends[i] = 600; }
+            }
+            const std::vector<uint8_t> source =
+                pattern(input_rows * feature_bytes, static_cast<uint8_t>(feature_bytes));
+            const std::vector<uint8_t> expected =
+                segmented_reference(source, feature_bytes, starts, ends);
+            for (const Placement& place : placements) {
+                std::printf("[ TEST ] segmented pack: %u segments, %llu-byte rows, "
+                            "source +%llu, head %llu\n", segment_count,
+                            static_cast<unsigned long long>(feature_bytes),
+                            static_cast<unsigned long long>(place.source_offset),
+                            static_cast<unsigned long long>(place.head));
+                ring::AllocatedRing allocated(make_config(payload_cap));
+                allocated.init();
+                ring::RingState& state = allocated.state();
+                *state.payload_head = place.head;
+                const DeviceBytes device_source =
+                    upload_with_offset(source, place.source_offset);
+                int64_t* device_starts = upload_counts(starts);
+                int64_t* device_ends = upload_counts(ends);
+                ring::launch_record_producer_segmented_pack(
+                    state, device_source.data, source.size(), device_starts,
+                    device_ends, segment_count, feature_bytes, nullptr, 0);
+                CUDA_CHECK(cudaDeviceSynchronize());
+                expect_publication(state, 0, expected.size());
+                EXPECT(read_payload(state, place.head, expected.size()) == expected);
+                CUDA_CHECK(cudaFree(device_ends));
+                CUDA_CHECK(cudaFree(device_starts));
+                CUDA_CHECK(cudaFree(device_source.allocation));
+            }
+        }
+    }
+}
+
 static void test_record_device_gate_rejects_without_publication() {
     banner("false record gates leave ring state unchanged");
     ring::AllocatedRing allocated(make_config());
@@ -862,6 +940,7 @@ int main() {
     test_record_chunked_compacts_payload_head();
     test_record_chunked_unaligned_boundaries();
     test_record_sequence_and_segmented_pack();
+    test_segmented_pack_matches_reference();
     test_record_device_gate_rejects_without_publication();
     test_all_producers_handle_unaligned_addresses();
     test_grid_geometry();

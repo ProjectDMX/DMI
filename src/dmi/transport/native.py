@@ -27,10 +27,16 @@ _HOST_EXPORTS = frozenset(
 )
 _RING_EXPORTS = frozenset(
     {
+        "PAYLOAD_ALIGN",
         "BatchQueue",
         "CaptureLease",
         "ClickHouseRecordSink",
+        "D2HWindowGrantPolicyKind",
+        "D2HWindowMode",
+        "D2HWindowProgressKind",
+        "D2HWindowRuntimeSnapshot",
         "RecordSink",
+        "RecurringD2HWindowConfig",
         "ReferencePythonCaptureSink",
         "RingConfig",
         "RingEngine",

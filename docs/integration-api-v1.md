@@ -459,7 +459,10 @@ also checked for its ordered physical columns and types, primary key,
 floating-scalar, or integer-scalar materialization. `RecordType` describes the
 integration-owned row granularity. A `TransportSpec` declares one physical
 output, and `HookOutput` carries its source tensor and any device-side producer
-metadata.
+metadata. `OutputSizingMode` says when an output's physical size is known:
+`KNOWN_BEFORE_EXECUTION` (the default) or `RUNTIME_SIZED`, set through
+`TransportSpec.sizing_mode`. A CUDA-graph producer plan refuses a
+`RUNTIME_SIZED` output; such an output runs eagerly.
 
 `HookSpecV1` declares one generic hook and its ordered outputs. `HookRuntime`
 decides eligibility and associates metadata before each producer launch.
@@ -531,8 +534,9 @@ engine.capture_status()
 ```
 
 The public operations are `create_record_runtime()`, `bind_hook()`,
-`begin_step()`, `emit_output()`, `prepare_replay()`, `flush_and_wait()`,
-`capture_status()`, and `validate_capture_bounds()`.
+`begin_step()`, `emit_output()`, `prepare_replay()`, `define_d2h_window_pattern()`,
+`advance_boundary()`, `flush_and_wait()`, `capture_status()`, and
+`validate_capture_bounds()`.
 
 `RecordRuntime.bind_hook()` assigns stable output IDs and binds the hook to the
 record ring. `RecordRuntime.emit_output()` reserves and publishes one eager
@@ -540,6 +544,81 @@ descriptor before its host-selected producer occurrence.
 `RecordRuntime.prepare_replay()` publishes fresh descriptors for the
 host-selected entries in an existing physical plan. Every accepted producer
 occurrence has exactly one descriptor and one task.
+
+### Recurring D2H windows
+
+Recurring D2H windows constrain record-mode transfers to framework-supplied,
+repeating execution windows. The integration defines the pattern once and
+publishes one boundary at each ordered execution point:
+
+```python
+windows = dmi.RecurringD2HWindowConfig()
+windows.enabled = True
+windows.minimum_record_probe_retry_interval_occurrences = 4
+windows.timing_revalidation_retry_interval_occurrences = 4
+windows.capacity_flush_fallback_threshold = 3
+windows.capacity_flush_count_reset_interval_periods = 32
+windows.debug_enabled = False
+
+ring = dmi.RingConfig()
+ring.recurring_d2h_windows = windows
+engine = dmi.MonitoringEngine(
+    model_id="my-run",
+    host_engine=host,
+    ring_config=ring,
+)
+runtime = engine.create_record_runtime(record_format)
+
+accepted = runtime.define_d2h_window_pattern(
+    period=100,
+    windows=[(20, 30), (70, 80)],
+)
+
+# Enqueue this on the same ordered framework CUDA stream used by producers.
+runtime.advance_boundary()
+```
+
+`period` and every window endpoint are boundary-counter values. Windows must
+be nonempty, sorted, non-overlapping half-open ranges satisfying
+`0 <= begin < end <= period`. `initial_counter` defaults to zero and may be
+provided when defining a new pattern version; it must be below `2**48 - 1`.
+The boundary counter stops at `2**48 - 1`: a pattern that reaches it returns
+to batched draining until a new pattern is defined. Pattern definition and every
+`advance_boundary()` call must use the same ordered framework CUDA stream.
+Define a pattern before the first boundary call and before CUDA Graph capture.
+The definition returns `True` when the pattern is queued. It returns `False`
+without reactivating window scheduling when the engine has already entered
+terminal fallback. Invalid arguments and CUDA/runtime failures still raise.
+
+The drain learns a transferable byte grant independently for each recurring
+window. While the feature is active, ordinary batch thresholds and timeout
+flushes do not initiate D2H. Full ring capacity can still force a flush; after
+`capacity_flush_fallback_threshold` such completed flushes, the engine
+permanently returns to batched draining, in which `fallback_entry_threshold`
+ready entries (default one; `0` keeps `drain_flush_entry_threshold`) replace
+the entry-count trigger and the other `drain_flush` rules still apply. A
+too-small learned window
+periodically probes one complete record. Repeated failures wait increasingly
+long multiples of `minimum_record_probe_retry_interval_occurrences`.
+Defining a new version with the same `period` and `windows` as the active one
+(for example to restart its counter) keeps each window's learned grant; any
+other pattern starts learning from scratch.
+
+`RecordRuntime.set_d2h_window_suspended(suspended, *, timeout_s=600.0)`
+switches the windows off and on without losing what the drain learned, for
+example around a phase whose execution differs from the recurring pattern.
+`True` does not flush: the drain continues with batched draining (the same
+`fallback_entry_threshold`) and keeps the learned grants. `False` waits for
+the work already enqueued on the current CUDA stream, flushes everything
+published and resumes the windows; every record reserved before the call
+must be published by the time that flush ends, and none may be reserved
+while it runs. Both wait for the drain to take the switch, and
+both are refused on a runtime without windows. A switch that changes
+something is refused inside CUDA graph capture; one that asks for the state
+already in effect returns without doing anything. After terminal fallback a
+resume still flushes but does not reactivate the windows.
+`drain_policy="step_gated"` cannot be combined with windows, and
+`RingEngine.request_flush()` is refused on a ring with windows.
 
 When a hook uses a device gate, the integration must apply the same selection
 before host reservation and descriptor publication. A gated-off occurrence is
@@ -584,6 +663,19 @@ adapter does, so such a loss also latches the runtime. Ring failures that are
 not sink refusals, such as a CUDA error in the drain, raise under both
 policies.
 
+A window resume (`set_d2h_window_suspended(False)`) that does not finish
+within `timeout_s` because the sink is slow latches the runtime the same way
+(`"raise"`: `TimeoutError`; `"disable_capture"`: returns), and the windows
+stay suspended. After a latch, a switch requested later does nothing; one
+the drain already took still completes.
+
+One case slightly breaks this: if the drain is already waiting for pinned
+staging when a switch is requested and still has not taken it after
+`timeout_s` plus the drain grace (below), the switch is a ring failure
+instead, raised under both policies. A sink that refuses records within its
+admission timeout avoids this; one that keeps accepting records slowly, or
+never returns from `submit`, can hit it.
+
 A slow sink reaches the forward as a stall instead: a reservation that does
 not fit waits for the drain, which waits for the sink.
 `step_stall_budget_ms` caps the time the reservations of one step may wait.
@@ -618,6 +710,8 @@ previous call; the drain sleeps until a grant arrives, waits on its event
 granted records. Nothing synchronizes the forward's stream. A step without
 ring records (none emitted, or only oversized records, which take the forced
 flush and CPU-direct path as with the default policy) records no event.
+A call that raises (its event cannot be created or recorded) grants nothing:
+the records stay pending, and calling it again grants them.
 Beginning a step while the previous one still has ungranted ring records
 raises: those records would never be flushed. A forced flush (a reservation
 that does not fit, `flush_and_wait()`) works as with the default policy and
@@ -1301,6 +1395,7 @@ do not reconfigure it.
 | `clone_slices` | `False` | Clone multi-request slices so full assembled tensors can be released sooner. |
 | `insert_queue_max_bytes` | `4 GiB` | Reserved field; current v1 does not apply it to host queue limits. |
 | `insert_queue_max_items` | `65536` | Reserved field; current v1 does not apply it to host queue limits. |
+| `recurring_d2h_windows` | disabled configuration | Grouped `RecurringD2HWindowConfig`; supported only by the encoded-record ring. |
 
 Flush triggers are ORed, and full ring capacity always forces a flush. For
 live readback of small workloads, configure `drain_flush_timeout_us`; the poll
@@ -1310,6 +1405,22 @@ configuration can fail during ring construction.
 Actual ClickHouse queue batching/backpressure is controlled by
 `StageConfig.input_queue` and its public `QueueConfig`; do not rely on the two
 reserved ring fields.
+
+### `RecurringD2HWindowConfig`
+
+The grouped recurring-window configuration is copied with `RingConfig` during
+ring construction.
+
+| Field | Default | Meaning |
+| --- | --- | --- |
+| `enabled` | `False` | Enable recurring-window scheduling. |
+| `progress` | packed version/counter | Fixed progress backend for v1; leave unchanged. |
+| `grant_policy` | binary adaptive | Fixed grant policy for v1; leave unchanged. |
+| `minimum_record_probe_retry_interval_occurrences` | `0` | Recurring-window occurrences between minimum-record probes; must be positive when enabled. |
+| `timing_revalidation_retry_interval_occurrences` | `4` | Base recurring-window occurrences between failed timing-revalidation probes; must be positive when enabled. |
+| `capacity_flush_fallback_threshold` | `0` | Completed capacity-forced flushes before permanent batched fallback; must be positive when enabled. |
+| `capacity_flush_count_reset_interval_periods` | `32` | Reset accumulated capacity-forced-flush evidence when consecutive events are separated by at least this many complete pattern periods; must be positive when enabled. |
+| `debug_enabled` | `False` | Log each real recurring-window D2H issue and completion. |
 
 ### `ClickHouseClientConfig`
 

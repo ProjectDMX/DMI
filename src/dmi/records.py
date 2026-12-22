@@ -11,6 +11,7 @@ from typing import Any, Generic, Protocol, Sequence, TypeVar, runtime_checkable
 import torch
 
 from .adapters.base import StepReservation
+from .hooks import point as _hook_point
 from .hooks.record import (
     HookOutput,
     HookPointV1,
@@ -18,7 +19,7 @@ from .hooks.record import (
     OutputStorage,
     TransportType,
 )
-from .hooks.producer_plan import ProducerPlan, ProducerPlanEntry
+from .hooks.producer_plan import ProducerPlan, ProducerPlanEntry, _align_up
 
 
 MetadataT = TypeVar("MetadataT")
@@ -242,12 +243,53 @@ class RecordRuntime(Generic[MetadataT]):
         self._transport = transport
         self._format = record_format
         self._transport.configure_record_schema(record_format.schema)
+        self._combined_submit = transport.reserve_and_submit_records
+        bind_encoder = getattr(record_format, "_bind_native_encoder", None)
+        self._native_encode = bind_encoder(transport) if bind_encoder is not None else None
+        # Optional: undoes a format's per-descriptor bookkeeping for a
+        # descriptor that was encoded but not scheduled.
+        self._discard_encoded = getattr(record_format, "_discard_encoded", None)
         self._next_output_id = _DYNAMIC_OUTPUT_ID_BASE
         self._output_name_to_id: dict[str, int] = {}
         self._output_specs_by_name: dict[str, Any] = {}
         self._bound_output_ids: set[int] = set()
+        if self._native_encode is not None:
+            # Native packets skip _encode; the transport checks them against
+            # this set and their reservation item's entry before reserving.
+            transport._bind_record_output_ids(self._bound_output_ids)
         self._bound_hooks: set[int] = set()
         self._device_gated_output_ids: set[int] = set()
+
+    def define_d2h_window_pattern(
+        self,
+        *,
+        period: int,
+        windows: Sequence[tuple[int, int]],
+        initial_counter: int | None = None,
+    ) -> bool:
+        """Return whether a recurring contention-friendly pattern was accepted."""
+
+        return self._transport.define_d2h_window_pattern(
+            period=period,
+            windows=windows,
+            initial_counter=initial_counter,
+        )
+
+    def set_d2h_window_suspended(self, suspended: bool, *, timeout_s: float = 600.0) -> None:
+        """Temporarily use window fallback without discarding learned grants.
+
+        Entry does not flush. Return waits for producers and D2H, not storage.
+        Call outside graph capture on the stream ordering the producer prefix.
+        A resume that times out because the sink is slow is a capture
+        failure: ``TimeoutError`` under ``failure_policy="raise"``; under
+        ``"disable_capture"`` it returns and windows stay suspended.
+        """
+        self._transport.set_d2h_window_suspended(suspended, timeout_s=timeout_s)
+
+    def advance_boundary(self) -> None:
+        """Publish one ordered boundary for the active D2H pattern."""
+
+        self._transport.advance_boundary()
 
     def bind_hook(
         self,
@@ -338,9 +380,12 @@ class RecordRuntime(Generic[MetadataT]):
         the GPU passes an event recorded now on the current stream; it never
         flushes on its own. A step with no ring records (none emitted, or
         only oversized records, which bypass the ring) records no event.
-        Non-blocking. Beginning the next step while this step's ring records
-        are still ungranted raises. Records reserved before capture was
-        disabled are still granted: disabling stops new reservations only.
+        Non-blocking. A call that raises because its event cannot be
+        created or recorded grants nothing: its records stay pending, and
+        calling it again grants them. Beginning the next step while this
+        step's ring records are still ungranted raises. Records reserved
+        before capture was disabled are still granted: disabling stops new
+        reservations only.
         """
 
         self._transport.allow_flush_step()
@@ -350,6 +395,8 @@ class RecordRuntime(Generic[MetadataT]):
         entry: ProducerPlanEntry,
         metadata: MetadataT,
         output: HookOutput,
+        *,
+        reservation_bytes: int | None = None,
     ) -> StepReservation:
         """Reserve, publish a descriptor, and prepare one eager producer.
 
@@ -361,11 +408,41 @@ class RecordRuntime(Generic[MetadataT]):
         if self._transport.null_offload:
             return StepReservation.SKIPPED
         self._validate_entry_output(entry, output)
-        descriptor = self._encode(metadata, entry)
-        reservation = StepReservation(
-            self._transport.reserve_record(self._reservation_items((entry,)))
-        )
-        self._transport.push_record_descriptors((descriptor,))
+        return self._emit_output_impl(entry, metadata, output, reservation_bytes)
+
+    def _emit_prepared_output(
+        self,
+        entry: ProducerPlanEntry,
+        metadata: MetadataT,
+        output: HookOutput,
+        *,
+        reservation_bytes: int,
+    ) -> StepReservation:
+        """Integration-owned eager entry built from this same output tensor."""
+
+        if self._transport.null_offload:
+            return StepReservation.SKIPPED
+        if _hook_point._MONITORING_DEBUG:
+            self._validate_entry_output(entry, output)
+        return self._emit_output_impl(entry, metadata, output, reservation_bytes)
+
+    def _emit_output_impl(
+        self,
+        entry: ProducerPlanEntry,
+        metadata: MetadataT,
+        output: HookOutput,
+        reservation_bytes: int | None,
+    ) -> StepReservation:
+        descriptor = self._encode_submission(metadata, entry)
+        try:
+            reservation = self._submit_records(
+                (entry,), (descriptor,),
+                None if reservation_bytes is None else (reservation_bytes,),
+                submit_oversized=True,
+            )
+        except Exception:
+            self._discard((metadata,), (descriptor,))
+            raise
         if reservation is StepReservation.OVERSIZED:
             self._transport.submit_record_cpu_direct(output, entry)
         return reservation
@@ -374,6 +451,8 @@ class RecordRuntime(Generic[MetadataT]):
         self,
         plan: ProducerPlan,
         metadata: Sequence[MetadataT],
+        *,
+        reservation_bytes: Sequence[int] | None = None,
     ) -> StepReservation:
         """Bind fresh descriptors to a captured physical plan and reserve it."""
 
@@ -389,36 +468,82 @@ class RecordRuntime(Generic[MetadataT]):
             return StepReservation.SKIPPED
         if self._transport.null_offload:
             return StepReservation.SKIPPED
-        descriptors = tuple(
-            self._encode(item, entry)
-            for item, entry in zip(metadata_items, plan.entries)
-        )
-        reservation = StepReservation(
-            self._transport.reserve_record(self._reservation_items(plan.entries))
-        )
-        if reservation is not StepReservation.OVERSIZED:
-            self._transport.push_record_descriptors(descriptors)
+        descriptors = []
+        try:
+            for item, entry in zip(metadata_items, plan.entries):
+                descriptors.append(self._encode_submission(item, entry))
+            reservation = self._submit_records(
+                plan.entries, tuple(descriptors), reservation_bytes, submit_oversized=False,
+            )
+        except Exception:
+            self._discard(metadata_items, descriptors)
+            raise
+        if reservation is StepReservation.OVERSIZED:
+            # Nothing was published for an oversized replay.
+            self._discard(metadata_items, descriptors)
         return reservation
+
+    def _discard(self, metadata: Sequence[MetadataT], descriptors: Sequence[Any]) -> None:
+        if self._discard_encoded is not None:
+            for item, descriptor in zip(metadata, descriptors):
+                self._discard_encoded(item, descriptor)
+
+    def _encode_submission(self, metadata: MetadataT, entry: ProducerPlanEntry) -> Any:
+        if self._native_encode is not None and not _hook_point._MONITORING_DEBUG:
+            return self._native_encode(metadata, entry)
+        return self._encode(metadata, entry)
+
+    def _submit_records(self, entries, descriptors, reservation_bytes, *, submit_oversized):
+        items = self._reservation_items(entries, reservation_bytes)
+        if reservation_bytes is not None:
+            # _encode checked Python descriptors against the entry's bound;
+            # native packets are checked against the resolved bytes natively.
+            for descriptor, (size, _, entry) in zip(descriptors, items):
+                if size < entry.reservation_upper_bytes and isinstance(
+                        descriptor, RecordDescriptor):
+                    self._validate_resolved_slices(descriptor, size)
+        return StepReservation(self._combined_submit(
+            items, descriptors, submit_oversized=submit_oversized,
+        ))
 
     def _reservation_items(
         self,
         entries: Sequence[ProducerPlanEntry],
-    ) -> tuple[tuple[int, bool], ...]:
+        reservation_bytes: Sequence[int] | None = None,
+    ) -> tuple[tuple[int, bool, ProducerPlanEntry], ...]:
+        if reservation_bytes is not None:
+            if len(entries) != len(reservation_bytes):
+                raise ValueError("resolved reservation count must match producer entries")
+            for entry, size in zip(entries, reservation_bytes):
+                if not isinstance(size, int) or isinstance(size, bool):
+                    raise TypeError("resolved reservation bytes must be Python integers")
+                if size < 0 or size != _align_up(size):
+                    raise ValueError("resolved reservation bytes must be non-negative and aligned")
+                if size > entry.aligned_reservation_bytes:
+                    raise ValueError("resolved reservation exceeds producer input bound")
+                if entry.transport_type is TransportType.IDENTITY and size < _align_up(
+                    prod(entry.input_shape) * entry.element_size
+                ):
+                    raise ValueError("IDENTITY reservation cannot be smaller than actual bytes")
+            return tuple(
+                (size, self._needs_reclaim(entry, size), entry)
+                for entry, size in zip(entries, reservation_bytes)
+            )
         return tuple(
-            (entry.aligned_reservation_bytes, self._needs_reclaim(entry))
+            (entry.aligned_reservation_bytes, self._needs_reclaim(entry), entry)
             for entry in entries
         )
 
-    def _needs_reclaim(self, entry: ProducerPlanEntry) -> bool:
-        tensor_bytes = (
-            prod(entry.input_shape)
-            * torch.empty((), dtype=entry.dtype).element_size()
-        )
-        tensor_aligned_bytes = (tensor_bytes + 15) & ~15
+    def _needs_reclaim(
+        self, entry: ProducerPlanEntry, reservation_bytes: int | None = None,
+    ) -> bool:
+        tensor_bytes = prod(entry.input_shape) * entry.element_size
+        tensor_aligned_bytes = _align_up(tensor_bytes)
         return not (
             entry.transport_type is TransportType.IDENTITY
             and entry.output_id not in self._device_gated_output_ids
-            and entry.aligned_reservation_bytes == tensor_aligned_bytes
+            and (entry.aligned_reservation_bytes if reservation_bytes is None
+                 else reservation_bytes) == tensor_aligned_bytes
         )
 
     def _encode(
@@ -431,10 +556,14 @@ class RecordRuntime(Generic[MetadataT]):
                 f"producer output_id {entry.output_id} is not bound to this runtime"
             )
         descriptor = self._format.encode(metadata, entry)
-        self._validate_descriptor(descriptor, expected_output_id=entry.output_id)
-        if descriptor.rows and not descriptor.has_payload:
-            raise ValueError("producer RecordDescriptor must contain a PayloadSlice")
-        self._validate_payload_slices(descriptor, entry)
+        try:
+            self._validate_descriptor(descriptor, expected_output_id=entry.output_id)
+            if descriptor.rows and not descriptor.has_payload:
+                raise ValueError("producer RecordDescriptor must contain a PayloadSlice")
+            self._validate_payload_slices(descriptor, entry)
+        except Exception:
+            self._discard((metadata,), (descriptor,))
+            raise
         return descriptor
 
     def _validate_descriptor(
@@ -510,6 +639,25 @@ class RecordRuntime(Generic[MetadataT]):
                 end is not None and end > entry.reservation_upper_bytes
             ):
                 raise ValueError("PayloadSlice exceeds producer reservation bound")
+
+    @staticmethod
+    def _validate_resolved_slices(
+        descriptor: RecordDescriptor,
+        reservation_bytes: int,
+    ) -> None:
+        # A resolved reservation may be smaller than the entry's bound. Only
+        # host-side sizes are compared: a device row count that differs from
+        # the counts the slices were built from, or a slice ending in the
+        # reservation's alignment padding, is not caught here.
+        for row in descriptor.rows:
+            for payload in row:
+                if not isinstance(payload, PayloadSlice):
+                    continue
+                if payload.offset_bytes > reservation_bytes or (
+                    payload.nbytes is not None
+                    and payload.offset_bytes + payload.nbytes > reservation_bytes
+                ):
+                    raise ValueError("PayloadSlice exceeds producer reservation bound")
 
 
 def _require_identifier(value: str, label: str) -> None:

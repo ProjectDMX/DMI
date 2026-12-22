@@ -1,7 +1,7 @@
 // ring/ring_state.h -- Capture-safe descriptor passed by value into the producer kernel.
 //
-// All fields are raw device pointers and integral constants (POD).  The struct
-// is safe to copy into kernel arguments with no vtable, no destructor.
+// All fields are raw pointers and integral constants (POD).  The struct is
+// safe to copy into kernel arguments with no vtable, no destructor.
 //
 // Counter conventions:
 //   task_head, payload_head : written by producer (GPU), managed memory preferred on GPU
@@ -11,6 +11,7 @@
 // pre-forward capacity check before kernel launch.
 
 #pragma once
+#include <atomic>
 #include <cstdint>
 
 namespace ring {
@@ -36,6 +37,13 @@ struct RingState {
     // actual writes (EP upper-bound reservations etc.).  Counter is never
     // reset -- delta tracking on the CPU side handles wrap-around.
     uint64_t*   actual_bytes_counter;
+
+    // Host-only (read by the host launchers, never by device code): the
+    // engine's block count for producer copies above
+    // PRODUCER_LARGE_COPY_BYTES (0 = unset: proportional grid), and the
+    // engine-owned flag for printing it once.
+    uint32_t           producer_large_blocks = 0;
+    std::atomic<bool>* producer_large_blocks_printed = nullptr;
 };
 
 }  // namespace ring

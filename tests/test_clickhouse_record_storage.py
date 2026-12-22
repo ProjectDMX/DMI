@@ -320,3 +320,70 @@ def test_schema_driven_stage_revalidates_after_same_process_table_recreation():
             "event_id",
             "Int32",
         )
+
+
+def _record_engine(clickhouse_driver, layout):
+    from dmi.api.v1 import RecordSchema
+    from dmi.transport.native import ClickHouseClientConfig, DMXHostEngine, StageConfig
+
+    host = os.environ.get("DMX_DB_HOST", "127.0.0.1")
+    port = int(os.environ.get("DMX_DB_PORT", "9000"))
+    client = clickhouse_driver.Client(host=host, port=port)
+    config = ClickHouseClientConfig()
+    config.host, config.port, config.database = host, port, "default"
+    schema = RecordSchema((layout,), index_granularity=1024)
+    engine = DMXHostEngine(StageConfig.clickhouse_records(config, schema, parallelism=1))
+    return engine, client
+
+
+def test_empty_tensor_row_without_nbytes_is_stored():
+    clickhouse_driver = pytest.importorskip("clickhouse_driver")
+    from dmi.api.v1 import RecordCellType, RecordColumn, RecordLayout
+
+    table = f"dmi_record_empty_{uuid.uuid4().hex[:12]}"
+    layout = RecordLayout(
+        name="empty", table=table,
+        columns=(
+            RecordColumn("run", RecordCellType.STRING),
+            RecordColumn(
+                "payload", RecordCellType.TENSOR,
+                dtype_column="payload_dtype", shape_column="payload_shape",
+                bytes_column="payload_bytes",
+            ),
+        ),
+        primary_key=("run",), order_by=("run",),
+    )
+    engine, client = _record_engine(clickhouse_driver, layout)
+    payload = torch.empty((0, 3), dtype=torch.float32)
+
+    with _engine_table_cleanup(engine, client, (table,), graceful=True):
+        engine.start()
+        assert engine.wait_until_ready(10.0), [f.exc_what for f in engine.failures()]
+        engine.submit_record("empty", ["run-a", payload], ["string", "tensor"])
+        assert engine.flush_and_wait(10.0)
+        rows = client.execute(
+            f"SELECT run, payload_dtype, payload_shape, length(payload_bytes) "
+            f"FROM `{table}`"
+        )
+        assert rows == [("run-a", "torch.float", [0, 3], 0)]
+
+
+def test_scalar_only_row_without_nbytes_is_stored():
+    clickhouse_driver = pytest.importorskip("clickhouse_driver")
+    from dmi.api.v1 import RecordCellType, RecordColumn, RecordLayout
+
+    table = f"dmi_record_scalar_{uuid.uuid4().hex[:12]}"
+    layout = RecordLayout(
+        name="event", table=table,
+        columns=(RecordColumn("run", RecordCellType.STRING),
+                 RecordColumn("event_id", RecordCellType.INT64)),
+        primary_key=("run",), order_by=("run",),
+    )
+    engine, client = _record_engine(clickhouse_driver, layout)
+
+    with _engine_table_cleanup(engine, client, (table,), graceful=True):
+        engine.start()
+        assert engine.wait_until_ready(10.0), [f.exc_what for f in engine.failures()]
+        engine.submit_record("event", ["run-a", 7], ["string", "int64"])
+        assert engine.flush_and_wait(10.0)
+        assert client.execute(f"SELECT run, event_id FROM `{table}`") == [("run-a", 7)]

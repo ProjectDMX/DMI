@@ -14,6 +14,7 @@
 #include "ring/toggle_registry.h"
 #include "ring/toggle_device.h"
 #include <ATen/cuda/CUDAContext.h>  // at::cuda::getCurrentCUDAStream
+#include <c10/cuda/CUDAGuard.h>
 #include <algorithm>
 #include <atomic>
 #include <chrono>
@@ -47,6 +48,9 @@ std::string describe(const std::exception_ptr& failure) {
 
 void check_flush_cuda(cudaError_t error, const char* operation) {
     if (error == cudaSuccess) return;
+    // Consume the failure as this thread's last CUDA error: the exception
+    // reports it, and later GPU work on this thread does not fail with it.
+    cudaGetLastError();
     throw std::runtime_error(
         std::string("record flush ") + operation + " failed: " +
         cudaGetErrorString(error));
@@ -329,7 +333,9 @@ struct RingEnginePy::Impl {
     // skipped: every record still queued for the sink, from any step, and
     // every record the step still reserves are discarded, which leaves the
     // drain waiting only for the envelope the sink is admitting.
-    void wait_for_record_space() {
+    // counts_for_fallback: a ring-full wait (not an oversized reservation),
+    // which recurring D2H windows count toward their batched fallback.
+    void wait_for_record_space(bool counts_for_fallback) {
         cudaStream_t stream = at::cuda::getCurrentCUDAStream().stream();
         cudaStreamSynchronize(stream);
         auto& drain = engine.drain_thread();
@@ -338,7 +344,8 @@ struct RingEnginePy::Impl {
             ring::RecordFailurePolicy::kDisableCapture;
         const auto started = FlushClock::now();
         if (record_options.step_stall_budget_ms == 0) {
-            drain.force_flush_and_wait_until(FlushClock::time_point::max());
+            drain.force_flush_and_wait_until(FlushClock::time_point::max(),
+                                             counts_for_fallback);
             account_record_wait(started);
             return;
         }
@@ -346,7 +353,7 @@ struct RingEnginePy::Impl {
         // instead of submitting, so the sink is out of the path.
         if (skipping_step.load(std::memory_order_relaxed) ||
             (disable && consumer.failed())) {
-            wait_past_the_budget(started);
+            wait_past_the_budget(started, counts_for_fallback);
             return;
         }
         const auto budget = std::chrono::duration_cast<FlushClock::duration>(
@@ -356,7 +363,8 @@ struct RingEnginePy::Impl {
                 step_wait_ns.load(std::memory_order_relaxed)));
         const auto deadline =
             started + (spent < budget ? budget - spent : FlushClock::duration{});
-        const bool drained = drain.force_flush_and_wait_until(deadline);
+        const bool drained =
+            drain.force_flush_and_wait_until(deadline, counts_for_fallback);
         account_record_wait(started);
         if (drained) return;
 
@@ -380,7 +388,7 @@ struct RingEnginePy::Impl {
         }
         // The reservation must still complete: under CUDA-graph replay the
         // producers launch whatever the host decides.
-        wait_past_the_budget(FlushClock::now());
+        wait_past_the_budget(FlushClock::now(), counts_for_fallback);
     }
 
     // With the sink out of the path, what is left is the envelope it is
@@ -390,10 +398,12 @@ struct RingEnginePy::Impl {
     // a forward that never returns.  Either the sink held its admission past
     // its bound or the drain was slower than the grace assumes; the wait
     // cannot tell which, so the error names both.
-    void wait_past_the_budget(FlushClock::time_point started) {
+    void wait_past_the_budget(FlushClock::time_point started,
+                              bool counts_for_fallback) {
         auto& drain = engine.drain_thread();
         const auto deadline = started + sink_admission_bound + drain_grace;
-        const bool drained = drain.force_flush_and_wait_until(deadline);
+        const bool drained =
+            drain.force_flush_and_wait_until(deadline, counts_for_fallback);
         account_record_wait(started);
         if (drained) return;
         const auto ms = [](FlushClock::duration duration) {
@@ -425,6 +435,7 @@ static ring::RingConfig convert(const RingConfig& c) {
     r.task_ring_entries           = c.task_ring_entries;
     r.payload_ring_bytes          = c.payload_ring_bytes;
     r.pinned_staging_bytes        = c.pinned_staging_bytes;
+    r.producer_large_blocks       = c.producer_large_blocks;
     r.drain_poll_timeout_us       = c.drain_poll_timeout_us;
     r.drain_flush.task_ratio      = c.drain_flush_task_ratio;
     r.drain_flush.payload_ratio   = c.drain_flush_payload_ratio;
@@ -433,6 +444,9 @@ static ring::RingConfig convert(const RingConfig& c) {
     r.drain_flush.timeout_us      = c.drain_flush_timeout_us;
     r.clone_slices                = c.clone_slices;
     r.p2p_pool_cap_bytes          = c.p2p_pool_cap_bytes;
+    r.record_pool_cap_bytes       = c.record_pool_cap_bytes;
+    r.record_p2p_copy_threads     = c.record_p2p_copy_threads;
+    r.record_p2p_copy_parallel_min_bytes = c.record_p2p_copy_parallel_min_bytes;
     r.batch_submit                = c.batch_submit;
     r.insert_queue_max_bytes      = c.insert_queue_max_bytes;
     r.insert_queue_max_items      = c.insert_queue_max_items;
@@ -442,6 +456,12 @@ static ring::RingConfig convert(const RingConfig& c) {
         throw std::invalid_argument(
             "drain_policy must be 'autonomous' or 'step_gated', got '" +
             c.drain_policy + "'");
+    }
+    r.recurring_d2h_windows       = c.recurring_d2h_windows;
+    if (r.drain_step_gated && r.recurring_d2h_windows.enabled) {
+        // Both decide when the drain flushes; neither handles the other.
+        throw std::invalid_argument(
+            "recurring D2H windows cannot be combined with drain_policy 'step_gated'");
     }
     return r;
 }
@@ -743,7 +763,7 @@ int RingEnginePy::prepare_step(uint64_t step_total_bytes,
     // stream so all producer kernels finish writing, then flush.
     cudaStream_t ms = at::cuda::getCurrentCUDAStream().stream();
     impl_->prepare_sync.measure([&] { return cudaStreamSynchronize(ms); });
-    impl_->prepare_drain.measure([&] { drain.force_flush_and_wait(); });
+    impl_->prepare_drain.measure([&] { drain.force_flush_and_wait(true); });
     if (reserve) drain.reserve(step_total_bytes, num_hooks);
     impl_->prepare_flushed.fetch_add(1, std::memory_order_relaxed);
     return STEP_RING_FLUSHED;
@@ -799,7 +819,7 @@ int RingEnginePy::reserve_record(
     }
 
     if (reservation_bytes > effective_cap || num_tasks > task_cap) {
-        impl_->wait_for_record_space();
+        impl_->wait_for_record_space(/*counts_for_fallback=*/false);
         drain.rethrow_drain_failure();
         drain.rethrow_record_reclaim_failure();
         drain.apply_pending_record_reclaims();
@@ -821,7 +841,7 @@ int RingEnginePy::reserve_record(
         return STEP_RING_OK;
     }
 
-    impl_->wait_for_record_space();
+    impl_->wait_for_record_space(/*counts_for_fallback=*/true);
     drain.rethrow_drain_failure();
     drain.rethrow_record_reclaim_failure();
     drain.apply_pending_record_reclaims();
@@ -869,10 +889,12 @@ void RingEnginePy::allow_flush_step() {
             "'step_gated'");
     }
     const uint64_t records = impl_->gap_records;
-    impl_->gap_records = 0;
     if (records == 0) return;  // nothing entered the ring in this gap
     impl_->engine.drain_thread().allow_flush_step(
         records, at::cuda::getCurrentCUDAStream().stream());
+    // Cleared only once the grant is queued: a failed grant leaves the
+    // records pending, and a retry grants them.
+    impl_->gap_records = 0;
 }
 
 RecordCaptureStatus RingEnginePy::record_capture_status() const {
@@ -1407,6 +1429,16 @@ RingFlushStats RingEnginePy::get_stats() const {
 }
 
 bool RingEnginePy::request_flush() {
+    // Decided by the configuration, not the current window mode, so the
+    // result never depends on timing.  While windows schedule D2H the drain
+    // would never see the request.
+    if (impl_->engine.recurring_d2h_windows_enabled()) {
+        throw std::logic_error(
+            "RingEngine.request_flush() is not supported on a ring with "
+            "recurring D2H windows; use MonitoringEngine.flush_and_wait() to "
+            "flush and wait, or RecordRuntime.set_d2h_window_suspended(True) "
+            "to drain without windows");
+    }
     return impl_->engine.drain_thread().request_flush();
 }
 
@@ -1493,6 +1525,91 @@ void RingEnginePy::flush_and_wait() {
     cudaStream_t ms = at::cuda::getCurrentCUDAStream().stream();
     cudaStreamSynchronize(ms);
     impl_->engine.drain_thread().force_flush_and_wait();
+}
+
+bool RingEnginePy::set_d2h_window_suspended(bool suspended, uint64_t timeout_ms) {
+    if (!impl_->engine.recurring_d2h_windows_enabled())
+        throw std::logic_error("D2H policy switch requires recurring windows");
+    if (timeout_ms == 0) throw std::invalid_argument("D2H policy timeout must be positive");
+    auto& drain = impl_->engine.drain_thread();
+    drain.rethrow_drain_failure();
+    drain.rethrow_record_reclaim_failure();
+    // A switch requested after a capture failure does nothing (one the drain
+    // already took still completes); the failure itself is reported by the
+    // runtime under its failure_policy.
+    auto& consumer = impl_->engine.record_consumer();
+    if (consumer.failed()) return true;
+    if (drain.window_suspended() == suspended) return true;
+    const auto deadline = record_flush_deadline(timeout_ms);
+    // Wait on the progress tensors' device's current stream.  One device
+    // query on the common path; the guard switches and restores only on a
+    // mismatch.
+    const auto device =
+        impl_->engine.d2h_window_progress_state().device_packed_progress.device();
+    std::optional<c10::cuda::CUDAGuard> device_guard;
+    if (c10::cuda::current_device() != device.index())
+        device_guard.emplace(device);
+    const auto stream = at::cuda::getCurrentCUDAStream(device.index()).stream();
+    cudaStreamCaptureStatus capture_status;
+    check_flush_cuda(cudaStreamIsCapturing(stream, &capture_status), "cudaStreamIsCapturing");
+    if (capture_status != cudaStreamCaptureStatusNone)
+        throw std::logic_error("D2H policy switch cannot run inside CUDA graph capture");
+    const auto target = drain.cpu_task_head();
+    if (!suspended && !wait_for_stream_prefix_until(stream, deadline))
+        throw std::runtime_error("D2H resume timed out waiting for producers; do not reuse runtime");
+    if (!drain.set_window_suspended_until(suspended, target, deadline)) {
+        // The sink did not take the backlog in time: a capture failure, so
+        // the runtime's failure_policy decides.  Windows stay suspended.
+        consumer.record_failure(std::make_exception_ptr(std::runtime_error(
+            "D2H window resume timed out waiting for the record sink")));
+        return false;
+    }
+    return true;
+}
+
+bool RingEnginePy::d2h_window_suspended() const {
+    return impl_->engine.drain_thread().window_suspended();
+}
+
+bool RingEnginePy::define_d2h_window_pattern(
+    uint64_t period,
+    std::vector<ring::D2HWindowOffset> windows,
+    std::optional<uint64_t> initial_counter) {
+    // Define on the progress tensors' device's current stream.  One device
+    // query on the common path; the guard switches and restores only on a
+    // mismatch.
+    const auto device =
+        impl_->engine.d2h_window_progress_state().device_packed_progress.device();
+    std::optional<c10::cuda::CUDAGuard> device_guard;
+    if (c10::cuda::current_device() != device.index())
+        device_guard.emplace(device);
+    cudaStream_t stream = at::cuda::getCurrentCUDAStream(device.index()).stream();
+    return impl_->engine.define_d2h_window_pattern(
+        period, std::move(windows), initial_counter, stream);
+}
+
+bool RingEnginePy::recurring_d2h_windows_enabled() const {
+    return impl_->engine.recurring_d2h_windows_enabled();
+}
+
+at::Tensor RingEnginePy::d2h_window_device_progress_tensor() const {
+    return impl_->engine.d2h_window_progress_state().device_packed_progress;
+}
+
+at::Tensor RingEnginePy::d2h_window_cpu_visible_progress_tensor() const {
+    return impl_->engine.d2h_window_progress_state().cpu_visible_packed_progress;
+}
+
+uint8_t RingEnginePy::d2h_window_progress_kind() const {
+    if (!impl_->engine.recurring_d2h_windows_enabled()) {
+        throw std::logic_error("recurring D2H windows are not enabled");
+    }
+    return static_cast<uint8_t>(impl_->engine.d2h_window_progress_kind());
+}
+
+ring::D2HWindowRuntimeSnapshot
+RingEnginePy::d2h_window_runtime_snapshot() const {
+    return impl_->engine.d2h_window_runtime_snapshot();
 }
 
 }  // namespace ring_py

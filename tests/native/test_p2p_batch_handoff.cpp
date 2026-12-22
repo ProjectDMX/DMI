@@ -39,11 +39,16 @@
 extern "C" cudaError_t cudaFreeHost(void*) { std::abort(); }
 
 namespace ring {
-DrainThread::DrainThread(RingState& rs, PinnedStaging& st, const RingConfig& cfg)
+DrainThread::DrainThread(RingState& rs, PinnedStaging& st, const RingConfig& cfg,
+                         D2HGrantController*, D2HWindowModeController*,
+                         std::function<void()>)
     : ring_(rs), staging_(st), cfg_(cfg) {}
 DrainThread::~DrainThread() noexcept = default;
 // Staging is never used here (every task has alloc_bytes == 0).
 void DrainThread::notify_staging_freed_bytes(uint64_t) { std::abort(); }
+// Window pauses are never requested here.
+DrainPauseToken DrainThread::pause_after_flush_and_wait() { std::abort(); }
+void DrainThread::resume(DrainPauseToken) { std::abort(); }
 }  // namespace ring
 
 namespace {

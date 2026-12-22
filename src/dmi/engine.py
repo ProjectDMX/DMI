@@ -39,6 +39,22 @@ def _ring_module() -> Any:
     return importlib.import_module("dmi.transport.ring")
 
 
+def _check_payload_alignment(native: Any) -> None:
+    """Refuse a native extension whose payload alignment is not Python's."""
+    from .hooks.catalog import PAYLOAD_ALIGN
+
+    native_alignment = getattr(native, "PAYLOAD_ALIGN", None)
+    if native_alignment is None:
+        raise RuntimeError(
+            "the native extension predates this Python package (it has no "
+            "PAYLOAD_ALIGN); rebuild it")
+    if int(native_alignment) != PAYLOAD_ALIGN:
+        raise RuntimeError(
+            f"payload alignment mismatch: Python PAYLOAD_ALIGN={PAYLOAD_ALIGN}, "
+            f"native PAYLOAD_ALIGN={native_alignment}; rebuild the native "
+            "extension")
+
+
 def effective_ring_bytes(payload_bytes: int, staging_bytes: int) -> int:
     """Usable per-step byte capacity across payload and staging rings.
 
@@ -650,6 +666,7 @@ class MonitoringEngine:
         ):
             raise TypeError("record_sink must be a native RecordSink")
         self._reject_a_sink_the_config_did_not_ask_for(record_sink)
+        _check_payload_alignment(_native_engine)
         if record_sink is None and self._host_engine is not None:
             _native_engine._load_extension()._validate_record_host_schema(
                 self._host_engine,
@@ -868,6 +885,7 @@ class MonitoringEngine:
             )
         _rt = _ring_module()
         _native_engine = _native_module()
+        _check_payload_alignment(_native_engine)
 
         if self._ring_transport is not None:
             old_record_mode = self._record_mode

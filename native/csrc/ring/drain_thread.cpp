@@ -5,9 +5,13 @@
 // Space is guaranteed by the pre-forward capacity check in Python.
 
 #include "drain_thread.h"
+#include "d2h_window_mode.h"
+#include "recurring_d2h_grant_controller.h"
 #include "publication_word.h"
 #include "ring_config.h"
 #include "ring_debug.h"
+#include "record_stall_budget.h"
+#include "steady_wait.h"
 
 #include <ATen/ATen.h>
 #include <cassert>
@@ -54,9 +58,19 @@ void throw_cuda_failure(const char* operation, cudaError_t error) {
 }  // namespace
 
 // ---------------------------------------------------------------------------
-DrainThread::DrainThread(RingState& rs, PinnedStaging& staging,
-                         const RingConfig& cfg)
-    : ring_(rs), staging_(staging), cfg_(cfg)
+DrainThread::DrainThread(
+    RingState& rs,
+    PinnedStaging& staging,
+    const RingConfig& cfg,
+    D2HGrantController* grant_controller,
+    D2HWindowModeController* mode_controller,
+    std::function<void()> capacity_flush_callback)
+    : ring_(rs),
+      staging_(staging),
+      cfg_(cfg),
+      grant_controller_(grant_controller),
+      mode_controller_(mode_controller),
+      capacity_flush_callback_(std::move(capacity_flush_callback))
 {
     cudaError_t error = cudaGetDevice(&owner_device_);
     if (error != cudaSuccess) {
@@ -111,6 +125,12 @@ void DrainThread::stop() {
         if (!running_.exchange(false)) return;
     }
     cv_.notify_all();
+    flush_done_cv_.notify_all();
+    // A window resume's staging wait checks running_ under staging_mu_, not
+    // mu_: taking it here means it cannot miss this wake-up between its check
+    // and its wait.
+    { std::lock_guard<std::mutex> lk(staging_mu_); }
+    staging_cv_.notify_all();
     if (thread_.joinable()) thread_.join();
 }
 
@@ -140,7 +160,7 @@ bool DrainThread::request_flush() {
 // Called from Python thread with GIL released.  Caller must have done
 // cudaStreamSynchronize(main_stream) first so all GPU writes are visible.
 // ---------------------------------------------------------------------------
-void DrainThread::force_flush_and_wait() {
+void DrainThread::force_flush_and_wait(bool counts_for_fallback) {
     uint64_t generation = 0;
     {
         std::lock_guard<std::mutex> lk(mu_);
@@ -148,7 +168,10 @@ void DrainThread::force_flush_and_wait() {
         // to stderr instead of throwing.  Preserve that API behavior while
         // allowing stop() to clean up a terminally failed drain worker.
         if (drain_failure_) return;
+        if (exited_) throw std::runtime_error("drain stopped");
         generation = ++flush_requested_generation_;
+        pending_flush_counts_for_fallback_ =
+            pending_flush_counts_for_fallback_ || counts_for_fallback;
         notified_ = true;
     }
     cv_.notify_one();  // wake drain thread
@@ -161,19 +184,23 @@ void DrainThread::force_flush_and_wait() {
 }
 
 bool DrainThread::force_flush_and_wait_until(
-    std::chrono::steady_clock::time_point deadline) {
+    std::chrono::steady_clock::time_point deadline,
+    bool counts_for_fallback) {
     uint64_t generation = 0;
     {
         std::lock_guard<std::mutex> lk(mu_);
         if (drain_failure_) std::rethrow_exception(drain_failure_);
+        if (exited_) throw std::runtime_error("drain stopped");
         generation = ++flush_requested_generation_;
+        pending_flush_counts_for_fallback_ =
+            pending_flush_counts_for_fallback_ || counts_for_fallback;
         notified_ = true;
     }
     cv_.notify_one();
 
     std::unique_lock<std::mutex> lk(mu_);
-    const bool completed = flush_done_cv_.wait_until(
-        lk, deadline, [this, generation] {
+    const bool completed = wait_until_steady(
+        flush_done_cv_, lk, deadline, [this, generation] {
             return flush_completed_generation_ >= generation ||
                    static_cast<bool>(drain_failure_);
         });
@@ -182,6 +209,166 @@ bool DrainThread::force_flush_and_wait_until(
     lk.unlock();
     if (failure) std::rethrow_exception(failure);
     return true;
+}
+
+DrainPauseToken DrainThread::pause_after_flush_and_wait() {
+    uint64_t generation = 0;
+    {
+        std::unique_lock<std::mutex> lock(mu_);
+        if (drain_failure_) std::rethrow_exception(drain_failure_);
+        // Only one pause may be outstanding.  The loop acknowledges just the
+        // newest requested generation, so two concurrent requesters would each
+        // leave with a token while only the newer one could ever resume; the
+        // loop would then wait forever and every later force_flush_and_wait()
+        // or reserve_record() would hang behind it.  Queue instead.
+        pause_entry_cv_.wait(lock, [this] {
+            return !pause_outstanding_ || static_cast<bool>(drain_failure_) ||
+                exited_;
+        });
+        if (drain_failure_) std::rethrow_exception(drain_failure_);
+        if (exited_) throw std::runtime_error("drain stopped");
+        pause_outstanding_ = true;
+        generation = ++pause_requested_generation_;
+        notified_ = true;
+    }
+    cv_.notify_one();
+
+    std::unique_lock<std::mutex> lock(mu_);
+    flush_done_cv_.wait(lock, [this, generation] {
+        return pause_acknowledged_generation_ >= generation ||
+            pause_failed_generation_ >= generation ||
+            static_cast<bool>(drain_failure_);
+    });
+    if (pause_acknowledged_generation_ < generation &&
+        pause_failed_generation_ >= generation) {
+        // The drain exited first: no valid token exists for this request.
+        pause_outstanding_ = false;
+        lock.unlock();
+        pause_entry_cv_.notify_one();
+        throw std::runtime_error("drain stopped");
+    }
+    if (drain_failure_) {
+        // The loop will never acknowledge this request; release the slot so a
+        // later caller reports the failure instead of blocking on entry.
+        std::exception_ptr failure = drain_failure_;
+        pause_outstanding_ = false;
+        lock.unlock();
+        pause_entry_cv_.notify_one();
+        std::rethrow_exception(failure);
+    }
+    return DrainPauseToken{generation};
+}
+
+void DrainThread::resume(DrainPauseToken token) {
+    {
+        std::lock_guard<std::mutex> lock(mu_);
+        if (token.generation == 0 || !pause_outstanding_ ||
+            token.generation != pause_acknowledged_generation_ ||
+            token.generation <= pause_resumed_generation_) {
+            // Silently ignoring a token the loop cannot act on leaves the drain
+            // paused for good, which surfaces later as an unrelated hang.  Fail
+            // where the mistake is.
+            throw std::logic_error(
+                "DrainThread::resume: token does not match the outstanding "
+                "pause");
+        }
+        pause_resumed_generation_ = token.generation;
+        pause_outstanding_ = false;
+    }
+    cv_.notify_one();
+    pause_entry_cv_.notify_one();
+}
+
+bool DrainThread::set_window_suspended_until(
+    bool suspended, uint64_t target_task_head,
+    std::chrono::steady_clock::time_point deadline) {
+    std::unique_lock<std::mutex> lk(mu_);
+    if (drain_failure_) std::rethrow_exception(drain_failure_);
+    if (!running_) throw std::runtime_error("D2H policy switch on a stopped drain");
+    if (window_request_generation_ != window_ack_generation_)
+        throw std::logic_error("D2H policy switch already pending");
+    if (window_suspended_.load() == suspended) return true;
+    window_requested_suspended_ = suspended;
+    window_target_task_head_ = target_task_head;
+    window_request_deadline_ = deadline;
+    const auto generation = ++window_request_generation_;
+    notified_ = true;
+    cv_.notify_one();
+    // The drain answers by the deadline unless one batch already in flight
+    // (its D2H copy and sync are not deadline-bounded) holds it: allow the
+    // drain grace on top.  No answer by then is a stuck drain.  Saturating:
+    // a deadline at the clock's end waits as long.
+    const auto grace = std::chrono::duration_cast<
+        std::chrono::steady_clock::duration>(
+            record_drain_grace(ring_.payload_cap, staging_.capacity()));
+    const auto answer_by =
+        deadline > std::chrono::steady_clock::time_point::max() - grace
+            ? std::chrono::steady_clock::time_point::max()
+            : deadline + grace;
+    const bool ready = wait_until_steady(flush_done_cv_, lk, answer_by, [&] {
+        return window_ack_generation_ >= generation || drain_failure_ || !running_;
+    });
+    if (drain_failure_) std::rethrow_exception(drain_failure_);
+    if (!running_) throw std::runtime_error("drain stopped during D2H policy switch");
+    if (!ready) {
+        lk.unlock();
+        auto failure = std::make_exception_ptr(std::runtime_error(
+            "D2H policy switch: the drain did not answer; runtime cannot be reused"));
+        record_drain_failure(failure);
+        std::rethrow_exception(failure);
+    }
+    return !window_switch_timed_out_;
+}
+
+void DrainThread::process_window_request() {
+    uint64_t generation, target;
+    bool suspended;
+    std::chrono::steady_clock::time_point deadline;
+    {
+        std::lock_guard<std::mutex> lk(mu_);
+        if (window_request_generation_ == window_ack_generation_) return;
+        generation = window_request_generation_;
+        suspended = window_requested_suspended_;
+        target = window_target_task_head_;
+        deadline = window_request_deadline_;
+    }
+    if (suspended) {
+        if (grant_controller_) grant_controller_->suspend_learning();
+        window_suspended_.store(true);
+    } else {
+        // Still suspended. This entire command runs between drain batches,
+        // so no separate externally-held pause (or resume waiter) is needed.
+        bool timed_out = false;
+        do_full_flush(deadline, &timed_out);
+        // stop() wins: the caller already reports "drain stopped", and the
+        // final flush delivers what this resume left pending.
+        if (!running_.load()) return;
+        if (!timed_out) {
+            rethrow_record_reclaim_failure();
+            apply_pending_record_reclaims();
+            std::lock_guard<std::mutex> lk(mgmt_mu_);
+            if (cpu_task_head_ != target || cpu_task_tail_ != target ||
+                !pending_task_reclaims_.empty() || pending_entries_ != 0 ||
+                cpu_payload_head_ != cpu_payload_tail_committed_)
+                throw std::runtime_error("D2H resume found incomplete producer publications");
+        }
+        std::lock_guard<std::mutex> lk(mu_);
+        if (drain_failure_) std::rethrow_exception(drain_failure_);
+        // A slow sink: stay suspended (learned grants kept, batched drain
+        // continues) and report the timeout to the caller.
+        window_switch_timed_out_ =
+            timed_out || std::chrono::steady_clock::now() >= deadline;
+        if (!window_switch_timed_out_) {
+            if (grant_controller_) grant_controller_->resume_learning();
+            window_suspended_.store(false);
+        }
+    }
+    {
+        std::lock_guard<std::mutex> lk(mu_);
+        if (suspended) window_switch_timed_out_ = false;
+        window_ack_generation_ = generation;
+    }
+    flush_done_cv_.notify_all();
 }
 
 void DrainThread::record_drain_failure(std::exception_ptr failure) {
@@ -197,6 +384,7 @@ void DrainThread::record_drain_failure(std::exception_ptr failure) {
         flush_completed_generation_ = flush_requested_generation_;
     }
     flush_done_cv_.notify_all();
+    pause_entry_cv_.notify_all();
 
     if (!first_failure) return;
     try {
@@ -352,14 +540,20 @@ void DrainThread::rethrow_drain_failure() {
 // ---------------------------------------------------------------------------
 void DrainThread::allow_flush_step(uint64_t records, cudaStream_t stream) {
     if (records == 0) return;
+    // A failed call also leaves the error as this thread's last CUDA error;
+    // it is consumed here, so the exception reports it and later GPU work on
+    // this thread does not fail with it.
     cudaEvent_t event = nullptr;
-    throw_cuda_failure(
-        "cudaEventCreateWithFlags",
-        cudaEventCreateWithFlags(
-            &event, cudaEventBlockingSync | cudaEventDisableTiming));
+    const cudaError_t created = cudaEventCreateWithFlags(
+        &event, cudaEventBlockingSync | cudaEventDisableTiming);
+    if (created != cudaSuccess) {
+        cudaGetLastError();
+        throw_cuda_failure("cudaEventCreateWithFlags", created);
+    }
     const cudaError_t recorded = cudaEventRecord(event, stream);
     if (recorded != cudaSuccess) {
         cudaEventDestroy(event);
+        cudaGetLastError();
         throw_cuda_failure("cudaEventRecord", recorded);
     }
     {
@@ -398,7 +592,10 @@ void DrainThread::submit_cpu_direct(at::Tensor cpu_tensor, uint64_t tensor_bytes
 // ---------------------------------------------------------------------------
 // do_full_flush -- drain all pending entries.  Called by drain thread only.
 // ---------------------------------------------------------------------------
-void DrainThread::do_full_flush() {
+bool DrainThread::do_full_flush(std::chrono::steady_clock::time_point deadline,
+                                bool* abandoned) {
+    const bool bounded = deadline != std::chrono::steady_clock::time_point::max();
+    bool moved_data = false;
     for (;;) {
         uint64_t flush_count = 0, flush_bytes = 0;
         {
@@ -412,15 +609,34 @@ void DrainThread::do_full_flush() {
                 flush_count++;
             }
             if (flush_count == 0) break;
-            flush_state_update(flush_count, flush_bytes);
+            if (!bounded) flush_state_update(flush_count, flush_bytes);
         }
-        {
+        if (!bounded) {
             std::unique_lock<std::mutex> lk(staging_mu_);
             telemetry_.wait_for_space(staging_cv_, lk,
                 [&] { return staging_.free_bytes() >= flush_bytes; });
+        } else {
+            // A window resume waits for staging before releasing ring slots,
+            // so a batch whose wait ends at the deadline or at stop() stays
+            // pending.  Only this thread moves the tails and scanned_, so the
+            // batch chosen above is still the ring's prefix.
+            {
+                std::unique_lock<std::mutex> lk(staging_mu_);
+                telemetry_.wait_for_space_until(staging_cv_, lk, deadline, [&] {
+                    return staging_.free_bytes() >= flush_bytes || !running_.load();
+                });
+                if (staging_.free_bytes() < flush_bytes) {
+                    if (abandoned) *abandoned = true;
+                    return moved_data;
+                }
+            }
+            std::lock_guard<std::mutex> lk(mgmt_mu_);
+            flush_state_update(flush_count, flush_bytes);
         }
         enqueue_d2h(flush_bytes);
         sync_stream();
+        // Task slots were freed, even by records with no payload bytes.
+        moved_data = true;
         {
             std::lock_guard<std::mutex> lk(mgmt_mu_);
             cpu_payload_tail_committed_ = cpu_payload_tail_;
@@ -431,6 +647,7 @@ void DrainThread::do_full_flush() {
             trim_scanned(flush_count, flush_bytes);
         }
     }
+    return moved_data;
 }
 
 // ---------------------------------------------------------------------------
@@ -483,6 +700,94 @@ void DrainThread::flush_allowed() {
     }
 }
 
+bool DrainThread::do_window_decision() {
+    if (window_suspended_.load()) return false;
+    if (!grant_controller_ || !mode_controller_) return false;
+
+    const D2HWindowMode before = mode_controller_->mode();
+    if (before != D2HWindowMode::ENABLED_NO_PATTERN &&
+        before != D2HWindowMode::ENABLED_ACTIVE) return false;
+
+    uint64_t flush_count = 0;
+    uint64_t flush_bytes = 0;
+    std::optional<D2HWindowAdmission> admission;
+    {
+        std::lock_guard<std::mutex> lock(mgmt_mu_);
+        scan_ready();
+
+        uint64_t staging_free = 0;
+        {
+            std::lock_guard<std::mutex> staging_lock(staging_mu_);
+            staging_free = staging_.free_bytes();
+        }
+
+        // pending_bytes_ is already the aligned sum of scanned_, so the prefix
+        // walk is only needed when the backlog cannot fit whole.  In ACTIVE
+        // mode data is deliberately held back and scanned_ grows toward
+        // task_ring_entries, and this runs every drain_poll_timeout_us while
+        // holding the lock prepare_step()/reserve_record() need.
+        uint64_t full_count = pending_entries_;
+        uint64_t full_bytes = pending_bytes_;
+        if (pending_bytes_ > staging_free) {
+            full_count = 0;
+            full_bytes = 0;
+            for (const uint64_t actual_bytes : scanned_) {
+                const uint64_t aligned = align_up(actual_bytes, PAYLOAD_ALIGN);
+                if (aligned > staging_free - full_bytes) break;
+                full_bytes += aligned;
+                ++full_count;
+            }
+        }
+
+        D2HWindowAvailability availability{};
+        availability.full_grant_bytes = full_bytes;
+        if (full_count != 0) {
+            availability.first_record_bytes =
+                align_up(scanned_.front(), PAYLOAD_ALIGN);
+        }
+        admission = grant_controller_->poll(availability);
+        if (!mode_controller_->window_scheduling_in_effect()) return false;
+        if (!admission.has_value() || full_count == 0) return true;
+
+        if (admission->decision.minimum_record_probe()) {
+            const uint64_t aligned =
+                align_up(scanned_.front(), PAYLOAD_ALIGN);
+            if (aligned <= admission->decision.byte_limit) {
+                flush_count = 1;
+                flush_bytes = aligned;
+            }
+        } else {
+            for (uint64_t index = 0; index < full_count; ++index) {
+                const uint64_t aligned =
+                    align_up(scanned_[index], PAYLOAD_ALIGN);
+                if (aligned > admission->decision.byte_limit - flush_bytes) break;
+                flush_bytes += aligned;
+                ++flush_count;
+            }
+        }
+
+        if (flush_count == 0 ||
+            !grant_controller_->commit(*admission, flush_bytes)) {
+            return true;
+        }
+        flush_state_update(flush_count, flush_bytes);
+    }
+
+    enqueue_d2h(flush_bytes);
+    sync_stream();
+    grant_controller_->complete(*admission, flush_bytes);
+    {
+        std::lock_guard<std::mutex> lock(mgmt_mu_);
+        cpu_payload_tail_committed_ = cpu_payload_tail_;
+    }
+    submit_to_p2p(flush_count, flush_bytes);
+    {
+        std::lock_guard<std::mutex> lock(mgmt_mu_);
+        trim_scanned(flush_count, flush_bytes);
+    }
+    return true;
+}
+
 // ---------------------------------------------------------------------------
 // Main loop
 // ---------------------------------------------------------------------------
@@ -508,27 +813,56 @@ void DrainThread::loop() {
             }
         }
 
-        // Check for force-flush request
+        // Check for force-flush and pause requests together so one physical
+        // full flush can satisfy the generations observed in this snapshot.
         uint64_t flush_generation = 0;
+        uint64_t pause_generation = 0;
+        bool counts_for_fallback = false;
         {
             std::lock_guard<std::mutex> lk(mu_);
             if (flush_requested_generation_ > flush_completed_generation_) {
                 flush_generation = flush_requested_generation_;
+                counts_for_fallback = pending_flush_counts_for_fallback_;
+                pending_flush_counts_for_fallback_ = false;
+            }
+            if (pause_requested_generation_ >
+                pause_acknowledged_generation_) {
+                pause_generation = pause_requested_generation_;
             }
         }
 
-        if (flush_generation != 0) {
+        if (flush_generation != 0 || pause_generation != 0) {
+            bool moved_data = false;
             try {
-                do_full_flush();
+                // A full flush can outlast a window entirely, so the next poll
+                // must not read its counter and clock as a fresh observation.
+                if (grant_controller_) grant_controller_->note_observation_gap();
+                moved_data = do_full_flush();
+                if (moved_data && counts_for_fallback && !window_suspended_.load() &&
+                    capacity_flush_callback_) {
+                    capacity_flush_callback_();
+                }
             } catch (...) {
                 record_drain_failure(std::current_exception());
                 continue;
             }
             {
-                std::lock_guard<std::mutex> lk(mu_);
-                flush_completed_generation_ = flush_generation;
+                std::unique_lock<std::mutex> lk(mu_);
+                if (flush_generation != 0) {
+                    flush_completed_generation_ = flush_generation;
+                }
+                if (pause_generation != 0) {
+                    pause_acknowledged_generation_ = pause_generation;
+                }
+                flush_done_cv_.notify_all();
+                if (pause_generation != 0) {
+                    cv_.wait(lk, [this, pause_generation] {
+                        return pause_resumed_generation_ >= pause_generation ||
+                            !running_.load(std::memory_order_relaxed) ||
+                            static_cast<bool>(drain_failure_);
+                    });
+                }
             }
-            flush_done_cv_.notify_all();
             continue;  // skip normal sleep, re-check immediately
         }
 
@@ -568,6 +902,31 @@ void DrainThread::loop() {
             continue;
         }
 
+        try {
+            if (grant_controller_) process_window_request();
+            if (grant_controller_ && do_window_decision()) {
+                std::unique_lock<std::mutex> lk(mu_);
+                auto pred = [this] {
+                    return notified_ ||
+                        window_request_generation_ > window_ack_generation_ ||
+                        flush_requested_generation_ >
+                            flush_completed_generation_ ||
+                        pause_requested_generation_ >
+                            pause_acknowledged_generation_ ||
+                        !running_.load(std::memory_order_relaxed);
+                };
+                cv_.wait_for(
+                    lk,
+                    std::chrono::microseconds(cfg_.drain_poll_timeout_us),
+                    pred);
+                notified_ = false;
+                continue;
+            }
+        } catch (...) {
+            record_drain_failure(std::current_exception());
+            continue;
+        }
+
         uint64_t flush_count = 0, flush_bytes = 0;
         bool needs_flush = false;
 
@@ -597,6 +956,7 @@ void DrainThread::loop() {
 
         if (needs_flush) {
             try {
+                if (grant_controller_) grant_controller_->note_observation_gap();
                 {
                     std::unique_lock<std::mutex> lk(staging_mu_);
                     telemetry_.wait_for_space(staging_cv_, lk, [&] {
@@ -626,8 +986,11 @@ void DrainThread::loop() {
             std::unique_lock<std::mutex> lk(mu_);
             auto pred = [this] {
                 return notified_ ||
+                       window_request_generation_ > window_ack_generation_ ||
                        flush_requested_generation_ >
                            flush_completed_generation_ ||
+                       pause_requested_generation_ >
+                           pause_acknowledged_generation_ ||
                        !running_.load(std::memory_order_relaxed);
             };
             cv_.wait_for(lk, std::chrono::microseconds(cfg_.drain_poll_timeout_us), pred);
@@ -635,18 +998,35 @@ void DrainThread::loop() {
         }
     }
 
+    bool failed = false;
     {
         std::lock_guard<std::mutex> lk(mu_);
-        if (drain_failure_) return;
+        failed = static_cast<bool>(drain_failure_);
     }
 
-    // Final flush
-    try {
-        throw_cuda_failure("cudaDeviceSynchronize", cudaDeviceSynchronize());
-        do_full_flush();
-    } catch (...) {
-        record_drain_failure(std::current_exception());
+    // Final flush: deliver everything already published.
+    if (!failed) {
+        try {
+            throw_cuda_failure("cudaDeviceSynchronize", cudaDeviceSynchronize());
+            do_full_flush();
+        } catch (...) {
+            record_drain_failure(std::current_exception());
+        }
     }
+    mark_exited();
+}
+
+void DrainThread::mark_exited() {
+    {
+        std::lock_guard<std::mutex> lk(mu_);
+        // The final flush covered every flush requested before the exit; a
+        // pause cannot be honoured by an exited drain.
+        flush_completed_generation_ = flush_requested_generation_;
+        pause_failed_generation_ = pause_requested_generation_;
+        exited_ = true;
+    }
+    flush_done_cv_.notify_all();
+    pause_entry_cv_.notify_all();
 }
 
 // ---------------------------------------------------------------------------
@@ -727,7 +1107,14 @@ bool DrainThread::should_flush() const {
         fe >= static_cast<uint64_t>(fc.task_ratio * task_cap)) return true;
     if (fc.payload_ratio > 0.0f &&
         fb >= static_cast<uint64_t>(fc.payload_ratio * payload_cap)) return true;
-    if (fc.entry_threshold > 0 && fe >= fc.entry_threshold) return true;
+    // Fallback uses the same batched drain, with a default one-entry threshold.
+    // Active-window capacity thresholds and ordinary batching stay unchanged.
+    const bool fallback = mode_controller_ &&
+        (window_suspended_.load() || !mode_controller_->window_scheduling_in_effect());
+    const auto fallback_entries = cfg_.recurring_d2h_windows.fallback_entry_threshold;
+    const auto entry_threshold = fallback && fallback_entries > 0
+        ? fallback_entries : fc.entry_threshold;
+    if (entry_threshold > 0 && fe >= entry_threshold) return true;
     if (fc.byte_threshold > 0 && fb >= fc.byte_threshold) return true;
     if (fc.timeout_us > 0 && has_complete_time_) {
         auto elapsed = std::chrono::duration_cast<std::chrono::microseconds>(

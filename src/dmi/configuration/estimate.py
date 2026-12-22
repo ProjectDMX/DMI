@@ -39,12 +39,8 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import Optional
 
-from ..hooks.catalog import HOOK_DEFS
+from ..hooks.catalog import HOOK_DEFS, PAYLOAD_ALIGN
 from .schema import DMIConfig, LayerSelection, ModelDescriptor, ModelTopology
-
-# Mirrors ring::PAYLOAD_ALIGN. Every reservation is rounded up to this, so an
-# estimate that ignored it would under-count small tensors.
-PAYLOAD_ALIGN = 16
 
 SECONDS_PER_DAY = 86_400
 

@@ -17,6 +17,7 @@
 #include "pinned_staging.h"
 #include "drain_task.h"
 #include "pipeline_telemetry.h"
+#include "d2h_window_pause.h"
 
 #include <cuda_runtime.h>
 #include <atomic>
@@ -24,6 +25,7 @@
 #include <condition_variable>
 #include <deque>
 #include <exception>
+#include <functional>
 #include <mutex>
 #include <string>
 #include <thread>
@@ -31,20 +33,32 @@
 
 namespace ring {
 
+class D2HGrantController;
+class D2HWindowModeController;
+
 struct RecordReservationItem {
     uint64_t reserved_payload_bytes{0};
     bool needs_reclaim{false};
 };
 
-class DrainThread {
+class DrainThread : public DrainPauseControl {
 public:
-    DrainThread(RingState& rs, PinnedStaging& staging, const RingConfig& cfg);
+    DrainThread(
+        RingState& rs,
+        PinnedStaging& staging,
+        const RingConfig& cfg,
+        D2HGrantController* grant_controller = nullptr,
+        D2HWindowModeController* mode_controller = nullptr,
+        std::function<void()> capacity_flush_callback = {});
     ~DrainThread() noexcept;
 
     DrainThread(const DrainThread&)            = delete;
     DrainThread& operator=(const DrainThread&) = delete;
 
     void start();
+    // Stop the loop; the drain then flushes everything already published
+    // (the final flush) before the thread exits.  Requests that arrive after
+    // the exit raise "drain stopped".
     void stop();
 
     void notify();
@@ -59,19 +73,30 @@ public:
     // Request the drain thread to flush all pending entries, then block
     // until it finishes.  Caller must have done cudaStreamSynchronize on
     // the main stream first so all GPU writes are visible.
-    void force_flush_and_wait();
+    void force_flush_and_wait(bool counts_for_fallback = false);
 
     // Deadline-aware form used only by checked generic-record completion.
     // Returns false only when this request's flush generation has not
     // completed by deadline.  A timed-out request remains owned by the drain
     // thread; record-mode callers do not reuse the runtime after timeout.
     bool force_flush_and_wait_until(
-        std::chrono::steady_clock::time_point deadline);
+        std::chrono::steady_clock::time_point deadline,
+        bool counts_for_fallback = false);
+
+    DrainPauseToken pause_after_flush_and_wait() override;
+    void resume(DrainPauseToken token) override;
 
     // Step-gated drain: grant `records` more ring records, flushable once
     // the GPU passes an event recorded now on `stream` (the producers of
     // those records were enqueued on it before this call).  Non-blocking.
     void allow_flush_step(uint64_t records, cudaStream_t stream);
+    // Entry is non-flushing. Return flushes/checks the producer prefix first;
+    // caller must await its framework stream before requesting return.
+    // False: the resume flush did not finish by the deadline; windows stay
+    // suspended and the drain stays usable.
+    bool set_window_suspended_until(bool suspended, uint64_t target_task_head,
+                                   std::chrono::steady_clock::time_point deadline);
+    bool window_suspended() const noexcept { return window_suspended_.load(); }
 
     // Submit a CPU-direct tensor to drain -> p2p pipeline.
     // The tensor is already in pageable CPU memory; skips D2H and staging.
@@ -117,6 +142,9 @@ private:
     RingState&      ring_;
     PinnedStaging&  staging_;
     RingConfig      cfg_;
+    D2HGrantController* grant_controller_{nullptr};
+    D2HWindowModeController* mode_controller_{nullptr};
+    std::function<void()> capacity_flush_callback_;
     int             owner_device_{-1};
     cudaStream_t    stream_{};
 
@@ -161,8 +189,29 @@ private:
     // waiter.
     uint64_t                flush_requested_generation_{0};  // guarded by mu_
     uint64_t                flush_completed_generation_{0};  // guarded by mu_
+    bool                    pending_flush_counts_for_fallback_{false};
+    uint64_t                pause_requested_generation_{0};  // guarded by mu_
+    uint64_t                pause_acknowledged_generation_{0}; // guarded by mu_
+    uint64_t                pause_resumed_generation_{0};    // guarded by mu_
+    // At most one pause at a time: the loop acknowledges only the newest
+    // requested generation, so overlapping requesters must queue rather than
+    // each leave holding a token only one of them could resume.
+    bool                    pause_outstanding_{false};       // guarded by mu_
+    std::condition_variable pause_entry_cv_;
     std::exception_ptr      drain_failure_;                  // guarded by mu_
     std::condition_variable flush_done_cv_;
+    uint64_t window_request_generation_{0}; // guarded by mu_
+    uint64_t window_ack_generation_{0};     // guarded by mu_
+    bool window_requested_suspended_{false};
+    uint64_t window_target_task_head_{0};
+    std::chrono::steady_clock::time_point window_request_deadline_{};
+    std::atomic<bool> window_suspended_{false};
+    bool window_switch_timed_out_{false};   // guarded by mu_; last resume
+    // The loop and its final flush are over (or the loop gave up after a
+    // drain failure); requests can no longer be served.
+    bool exited_{false};                     // guarded by mu_
+    // Pause requests the loop could not honour before it exited.
+    uint64_t pause_failed_generation_{0};    // guarded by mu_
 
     // Step-gated drain grants (producing thread -> drain thread), guarded by
     // mu_.  allowed_records_ is the drain thread's own running total of
@@ -186,11 +235,23 @@ private:
     std::mutex              staging_mu_;
     std::condition_variable staging_cv_;
 
+    // After the final flush: requests made before the exit are settled.
+    void mark_exited();
+
     void loop();
 
     // Drain all pending entries -- called by the drain thread for an
     // outstanding flush generation.  Flushes repeatedly until empty.
-    void do_full_flush();
+    // Without a deadline each batch waits for staging as long as it takes.
+    // With one (a window resume), a batch whose staging wait reaches the
+    // deadline or stop() stays pending, *abandoned is set and the flush
+    // returns.  Returns whether it freed any task slot (a batch of empty
+    // records frees slots without moving payload bytes).
+    bool do_full_flush(std::chrono::steady_clock::time_point deadline =
+                           std::chrono::steady_clock::time_point::max(),
+                       bool* abandoned = nullptr);
+    bool do_window_decision();
+    void process_window_request();
 
     // Step-gated drain: flush records until the record tail reaches
     // allowed_records_.  Called by the drain thread after a grant's event.

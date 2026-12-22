@@ -31,6 +31,7 @@ from ...hooks.record import (
     RecordType,
     TransportSpec,
     TransportType,
+    OutputSizingMode,
 )
 from ...hooks.producer_plan import (
     ProducerPlan,
@@ -179,6 +180,7 @@ _NATIVE_EXPORTS = frozenset(
         "OnClosedPolicy",
         "OnFullPolicy",
         "QueueConfig",
+        "RecurringD2HWindowConfig",
         "RingConfig",
         "StageConfig",
         "ThreadFailure",
@@ -220,6 +222,7 @@ __all__ = [
     "HookRuntime",
     "TransportSpec",
     "TransportType",
+    "OutputSizingMode",
     "OutputStorage",
     "RecordType",
     "ProducerPlanEntry",
@@ -277,6 +280,7 @@ __all__ = [
     "hook_belongs_to_tp_rank",
     "LayerSelection",
     "RingConfig",
+    "RecurringD2HWindowConfig",
     "ClickHouseClientConfig",
     "StageConfig",
     "QueueConfig",

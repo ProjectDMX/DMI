@@ -4,14 +4,25 @@
 #include "p2p_thread.h"
 #include "buffer_pool.h"
 #include "pinned_staging.h"
+#include "steady_wait.h"
 
 #include <ATen/ATen.h>
+#include <algorithm>
+#include <charconv>
 #include <chrono>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <exception>
 #include <mutex>
 #include <optional>
+#include <condition_variable>
+#include <functional>
+#include <stdexcept>
+#include <string>
+#include <system_error>
+#include <thread>
+#include <vector>
 
 namespace ring {
 
@@ -205,7 +216,7 @@ bool P2PThread::wait_until_processed_until(
     auto reached = [&] {
         return tasks_processed_.load(std::memory_order_acquire) >= target;
     };
-    barrier_cv_.wait_until(lk, deadline, [&] { return reached() || stopped_; });
+    wait_until_steady(barrier_cv_, lk, deadline, [&] { return reached() || stopped_; });
     return reached();
 }
 
@@ -543,10 +554,124 @@ void P2PThread::do_post_processing(at::Tensor& tensor, const DrainTask& first_ta
 // ---------------------------------------------------------------------------
 // RecordP2PThread -- fixed schema-driven consumer path.
 // ---------------------------------------------------------------------------
+// Staging -> pageable copy of one record, optionally split across threads.
+// copy_threads_ threads copy disjoint byte slices of the SAME record and
+// are joined before the caller releases its staging range and hands the payload to the
+// consumer, so staging release order and payload/descriptor order are unchanged.
+// Records smaller than copy_parallel_min_bytes_ use one thread.  Each setting is the
+// RingConfig value when set (> 0), else DMI_P2P_COPY_THREADS /
+// DMI_P2P_COPY_PARALLEL_MIN_BYTES, else 1 thread / 8 MiB.
+
+// A copy setting from the environment: a plain non-negative decimal integer.
+static std::optional<uint64_t> env_copy_setting(const char* name) {
+    const char* v = std::getenv(name);
+    if (!v) return std::nullopt;
+    const char* end = v + std::strlen(v);
+    uint64_t n = 0;
+    const auto [last, ec] = std::from_chars(v, end, n);
+    if (v == end || ec != std::errc() || last != end) {
+        throw std::invalid_argument(std::string(name) +
+                                    " must be a non-negative integer, got \"" + v + "\"");
+    }
+    return n;
+}
+
+static uint64_t resolve_copy_threads(uint64_t configured) {
+    if (configured > 0) return configured;
+    const auto n = env_copy_setting("DMI_P2P_COPY_THREADS");
+    if (n && *n == 0) throw std::invalid_argument("DMI_P2P_COPY_THREADS must be at least 1");
+    return n.value_or(1);
+}
+
+static uint64_t resolve_copy_parallel_min_bytes(uint64_t configured) {
+    if (configured > 0) return configured;
+    return env_copy_setting("DMI_P2P_COPY_PARALLEL_MIN_BYTES").value_or(8ull << 20);
+}
+
+// Persistent workers for the parallel copy, created on the first parallel copy and joined
+// with the RecordP2PThread, so a record copy does not create and destroy threads
+// (per-thread stack mmap/munmap per record).
+class CopyWorkers {
+public:
+    explicit CopyWorkers(uint64_t n) {
+        try {
+            for (uint64_t i = 0; i < n; ++i) workers_.emplace_back([this, i] { run(i); });
+        } catch (...) {
+            // Join the workers already started; the record fails, the process goes on.
+            shutdown();
+            throw;
+        }
+    }
+    ~CopyWorkers() { shutdown(); }
+    // Worker i runs jobs[i] (i < jobs.size()); wait() returns when all of them finished.
+    void start(const std::vector<std::function<void()>>& jobs) {
+        { std::lock_guard<std::mutex> lk(mu_); jobs_ = &jobs; pending_ = jobs.size(); ++generation_; }
+        cv_.notify_all();
+    }
+    void wait() {
+        std::unique_lock<std::mutex> lk(mu_);
+        done_cv_.wait(lk, [this] { return pending_ == 0; });
+        jobs_ = nullptr;
+    }
+private:
+    void run(uint64_t index) {
+        uint64_t seen = 0;
+        while (true) {
+            const std::function<void()>* job = nullptr;
+            {
+                std::unique_lock<std::mutex> lk(mu_);
+                cv_.wait(lk, [&] { return stop_ || generation_ != seen; });
+                if (stop_) return;
+                seen = generation_;
+                if (jobs_ && index < jobs_->size()) job = &(*jobs_)[index];
+            }
+            if (!job) continue;
+            (*job)();
+            std::lock_guard<std::mutex> lk(mu_);
+            if (--pending_ == 0) done_cv_.notify_one();
+        }
+    }
+    void shutdown() {
+        { std::lock_guard<std::mutex> lk(mu_); stop_ = true; ++generation_; }
+        cv_.notify_all();
+        for (auto& w : workers_) w.join();
+    }
+    std::vector<std::thread> workers_;
+    std::mutex mu_;
+    std::condition_variable cv_, done_cv_;
+    const std::vector<std::function<void()>>* jobs_ = nullptr;
+    uint64_t pending_ = 0, generation_ = 0;
+    bool stop_ = false;
+};
+
+// Record payload pool settings.  A fresh allocation per record maps new
+// pages, and their first-touch faults cap the pinned-to-pageable copy (about
+// 2 GiB/s for 128 MiB records); recycled blocks are already faulted in.
+// Payloads under 1 MiB keep at::empty (the heap serves them); blocks are
+// rounded to 2 MiB, 2 MiB-aligned with huge-page advice, and a failed
+// allocation fails the record.
+static BufferPoolSettings record_pool_settings() {
+    BufferPoolSettings s;
+    s.min_bytes = 1ULL << 20;
+    s.granule = 2ULL << 20;
+    s.alignment = 2ULL << 20;
+    s.huge_pages = true;
+    s.throw_on_failure = true;
+    return s;
+}
+
 RecordP2PThread::RecordP2PThread(
     DrainThread& drain, std::shared_ptr<RecordSink> sink,
-    RecordFailurePolicy failure_policy)
-    : drain_(drain), consumer_(std::move(sink), failure_policy) {}
+    RecordFailurePolicy failure_policy, uint64_t pool_cap_bytes,
+    uint64_t copy_threads, uint64_t copy_parallel_min_bytes)
+    : drain_(drain), consumer_(std::move(sink), failure_policy),
+      copy_threads_(resolve_copy_threads(copy_threads)),
+      copy_parallel_min_bytes_(resolve_copy_parallel_min_bytes(copy_parallel_min_bytes)),
+      // pool_cap_bytes == 0: no pool, an exact-size at::empty per record.
+      pool_(pool_cap_bytes > 0
+                ? std::make_unique<BufferPool>(pool_cap_bytes,
+                                               record_pool_settings())
+                : nullptr) {}
 
 RecordP2PThread::~RecordP2PThread() noexcept {
     stop();
@@ -558,6 +683,12 @@ void RecordP2PThread::start() {
 
 void RecordP2PThread::stop() {
     if (thread_.joinable()) thread_.join();
+    // The copy workers serve only the joined loop thread; join them too, so
+    // a stopped engine that is still referenced keeps no idle workers.
+    copy_workers_.reset();
+    // Likewise the payload pool: its idle blocks are freed now, and payloads
+    // the sink still holds free their blocks when their last reference drops.
+    pool_.reset();
 }
 
 void RecordP2PThread::loop() {
@@ -569,6 +700,45 @@ void RecordP2PThread::loop() {
         drain_.pop_tasks(n, local);
         process(local);
     }
+}
+
+void RecordP2PThread::copy_record_payload(uint8_t* dst, const uint8_t* src1, uint64_t len1,
+                                         const uint8_t* src2, uint64_t len2) {
+    const uint64_t threads = copy_threads_;
+    const uint64_t min_bytes = copy_parallel_min_bytes_;
+    if (!copy_settings_printed_) {
+        // Once per engine, at its first copied record.
+        copy_settings_printed_ = true;
+        std::fprintf(stderr, "DMI_EFFECTIVE_P2P_COPY_THREADS=%llu (persistent workers)\n", (unsigned long long)threads);
+        std::fprintf(stderr, "DMI_EFFECTIVE_P2P_COPY_PARALLEL_MIN_BYTES=%llu\n", (unsigned long long)min_bytes);
+    }
+    const uint64_t total = len1 + len2;
+    // Copies [begin, end) of the logical payload (src1 followed by src2) into dst.
+    auto copy_range = [=](uint64_t begin, uint64_t end) {
+        if (begin < len1) {
+            const uint64_t e = std::min(end, len1);
+            std::memcpy(dst + begin, src1 + begin, e - begin);
+            begin = e;
+        }
+        if (begin < end) std::memcpy(dst + begin, src2 + (begin - len1), end - begin);
+    };
+    if (threads <= 1 || total < min_bytes) {
+        copy_range(0, total);
+        return;
+    }
+    // Only the record P2P thread calls this.
+    if (!copy_workers_) copy_workers_ = std::make_unique<CopyWorkers>(threads - 1);
+    CopyWorkers& workers = *copy_workers_;
+    const uint64_t slice = (total + threads - 1) / threads;
+    std::vector<std::function<void()>> jobs;
+    jobs.reserve(threads - 1);
+    for (uint64_t i = 1; i < threads; ++i) {
+        const uint64_t b = std::min(total, i * slice), e = std::min(total, (i + 1) * slice);
+        jobs.emplace_back([=] { if (b < e) copy_range(b, e); });
+    }
+    workers.start(jobs);
+    copy_range(0, std::min(total, slice));
+    workers.wait();
 }
 
 void RecordP2PThread::process(std::vector<DrainTask>& tasks) {
@@ -601,17 +771,15 @@ void RecordP2PThread::process(std::vector<DrainTask>& tasks) {
                     }
                 }
             } else {
-                payload = at::empty(
-                    {static_cast<int64_t>(task.tensor_total_bytes)},
-                    at::TensorOptions().dtype(at::kByte).device(at::kCPU));
-                uint8_t* dst = payload.data_ptr<uint8_t>();
-                if (task.data_len1 > 0) {
-                    std::memcpy(dst, task.data_ptr1, task.data_len1);
+                if (pool_) payload = pool_->acquire(task.tensor_total_bytes);
+                if (!payload.defined()) {
+                    payload = at::empty(
+                        {static_cast<int64_t>(task.tensor_total_bytes)},
+                        at::TensorOptions().dtype(at::kByte).device(at::kCPU));
                 }
-                if (task.data_len2 > 0) {
-                    std::memcpy(dst + task.data_len1,
-                                task.data_ptr2, task.data_len2);
-                }
+                copy_record_payload(payload.data_ptr<uint8_t>(),
+                                    static_cast<const uint8_t*>(task.data_ptr1), task.data_len1,
+                                    static_cast<const uint8_t*>(task.data_ptr2), task.data_len2);
             }
 
             // Once bytes are copied into pageable memory, the pinned range can

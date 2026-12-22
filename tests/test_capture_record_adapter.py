@@ -183,6 +183,9 @@ def test_capture_record_format_rejects_device_gate_before_binding():
         def configure_record_schema(self, _schema):
             pass
 
+        def reserve_and_submit_records(self, *_args, **_kwargs):
+            raise AssertionError("nothing may be submitted")
+
     class _HookRuntime:
         def should_emit(self, _hook):
             return True

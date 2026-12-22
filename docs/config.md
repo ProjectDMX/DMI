@@ -14,6 +14,7 @@ Python binding: `native/csrc/bindings.cpp` -> `RingConfig`
 |-----------|------|---------|-------------|
 | `task_ring_entries` | `uint64_t` | 1024 | Number of 64-bit publication slots in the GPU task/control ring. Power of 2 recommended. |
 | `payload_ring_bytes` | `uint64_t` | 256 MiB | Total size of the GPU circular payload byte buffer (HBM). Must be a multiple of `PAYLOAD_ALIGN` (16). |
+| `producer_large_blocks` | `uint32_t` | 0 | CUDA blocks for producer copies above 32 MiB (static, prefix and chunked producers, both ring kinds; never gather/head/fused/pack). `0` = not set: `DMI_PRODUCER_LARGE_BLOCKS`, else the proportional grid (one block per 16 KiB, at most 264). Static and prefix copies use the value as is; chunked copies with more than one chunk round it to a multiple of the chunk count within 264. Must be at most 2^31 - 1; an environment value outside 1 .. 2^31 - 1 fails engine construction. Each engine prints the effective value once to stderr, at its first copy above 32 MiB. |
 
 ## Pinned Staging
 
@@ -78,6 +79,58 @@ By default, timeout-based flushing is disabled and the drain thread flushes at
 are explicitly set to 0, the drain thread only flushes when the ring is 100%
 full or at `stop()` time.
 
+## Recurring D2H Windows (`recurring_d2h_windows`)
+
+This grouped configuration is disabled by default and is supported only by the
+HookPointV1 encoded-record path: pass the `RingConfig` to `MonitoringEngine`
+and create a `RecordRuntime` (which builds the record ring) before defining a
+pattern. A legacy ring refuses an enabled configuration.
+
+| Parameter | Type | Default | Description |
+|-----------|------|---------|-------------|
+| `enabled` | `bool` | false | Enable recurring-window scheduling. |
+| `fallback_entry_threshold` | `uint64_t` | 1 | While windows are not scheduling (no pattern active yet, suspended, or terminal fallback), a batched flush starts at this many ready entries in place of `drain_flush_entry_threshold`; the other `drain_flush` rules still apply. 0 keeps `drain_flush_entry_threshold`. |
+| `progress` | native enum | packed version/counter | Fixed progress backend for this version; leave unchanged. |
+| `grant_policy` | native enum | binary adaptive | Fixed byte-grant policy for this version; leave unchanged. |
+| `minimum_record_probe_retry_interval_occurrences` | `uint64_t` | 0 | Window occurrences between minimum-record probes; must be positive when enabled. |
+| `timing_revalidation_retry_interval_occurrences` | `uint64_t` | 4 | Base window occurrences between failed timing-revalidation probes; must be positive when enabled. |
+| `capacity_flush_fallback_threshold` | `uint64_t` | 0 | Completed capacity-forced flushes before permanent batched fallback; must be positive when enabled. |
+| `capacity_flush_count_reset_interval_periods` | `uint64_t` | 32 | Complete pattern periods of progress after which isolated capacity-forced-flush evidence ages out; must be positive when enabled. |
+| `debug_enabled` | `bool` | false | Log every real window-scheduled D2H issue and completion, plus each pattern-version activation. |
+
+The integration defines sorted, non-overlapping half-open window offsets
+within a positive period, then calls `RecordRuntime.advance_boundary()` at each
+ordered framework boundary. Both operations must use the same framework CUDA
+stream, and the pattern must be defined before the first marker or CUDA Graph
+capture.
+
+Windows cannot be combined with `drain_policy="step_gated"`: ring creation
+refuses the pair. `RingEngine.request_flush()` is refused on a ring with
+windows; use `MonitoringEngine.flush_and_wait()` to flush and wait, or
+`RecordRuntime.set_d2h_window_suspended(True)` to drain without windows.
+
+```python
+from dmi.api import v1 as dmi
+
+windows = dmi.RecurringD2HWindowConfig()
+windows.enabled = True
+windows.minimum_record_probe_retry_interval_occurrences = 4
+windows.timing_revalidation_retry_interval_occurrences = 4
+windows.capacity_flush_fallback_threshold = 3
+
+cfg = dmi.RingConfig()
+cfg.recurring_d2h_windows = windows
+
+engine = dmi.MonitoringEngine(
+    model_id="my-run",
+    host_engine=host,
+    ring_config=cfg,
+)
+runtime = engine.create_record_runtime(record_format)
+runtime.define_d2h_window_pattern(period=100, windows=[(20, 30), (70, 80)])
+runtime.advance_boundary()
+```
+
 ## P2P Thread / Output
 
 | Parameter | Type | Default | Description |
@@ -85,6 +138,9 @@ full or at `stop()` time.
 | `clone_slices` | `bool` | false | Clone per-request slices before submitting to the host engine. When true (and batch > 1), each slice is an independent tensor so the full assembled tensor can be freed immediately. When false, slices are views that keep the full tensor alive until consumed. |
 | `insert_queue_max_bytes` | `uint64_t` | 4 GiB | ClickHouse insert queue byte limit. The p2p thread blocks when the queue is full. |
 | `insert_queue_max_items` | `uint64_t` | 65536 | ClickHouse insert queue item-count limit. |
+| `record_p2p_copy_threads` | `uint64_t` | 0 | Record rings: threads that copy one record from staging to pageable memory, each a disjoint byte slice, joined before the record is delivered (delivery order unchanged). `0` = not set: `DMI_P2P_COPY_THREADS`, else 1. The extra threads start at the first record split across them. A value that is not a non-negative integer, or `0` threads, in the environment fails engine construction. Each record ring prints the effective value once to stderr, at its first copied record. |
+| `record_p2p_copy_parallel_min_bytes` | `uint64_t` | 0 | Record rings: smaller records are copied by one thread. `0` = not set: `DMI_P2P_COPY_PARALLEL_MIN_BYTES`, else 8 MiB (`0` in the environment splits every record). Printed with the thread count. |
+| `record_pool_cap_bytes` | `uint64_t` | 0 | Record rings: idle bytes the record payload pool retains. `0` disables the pool: every record payload is an exact-size allocation. With a pool, payloads of at least 1 MiB use recycled blocks rounded up to 2 MiB, 2 MiB-aligned with transparent huge-page advice, so the staging-to-pageable copy does not fault in fresh pages; a payload keeps its block until the sink drops it, and a failed block allocation fails that record. Smaller payloads are allocated exactly. |
 
 ## Constants (not configurable)
 

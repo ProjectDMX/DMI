@@ -74,7 +74,9 @@ public:
 
     void submit_record(GenericRecordRow row, uint64_t nbytes) {
         std::vector<dmx_host_queue_item> items;
-        items.emplace_back(std::move(row), nbytes);
+        // The queue rejects size 0; a row with only empty tensors (or no
+        // tensors and no explicit size) is still a row.
+        items.emplace_back(std::move(row), nbytes == 0 ? 1 : nbytes);
         Base::submit_items(std::move(items));
     }
 

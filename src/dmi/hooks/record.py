@@ -29,6 +29,13 @@ class TransportType(str, Enum):
     SEGMENTED_PACK = "segmented_pack"
 
 
+class OutputSizingMode(str, Enum):
+    """When the post-preprocessing physical output can be sized."""
+
+    KNOWN_BEFORE_EXECUTION = "known_before_execution"
+    RUNTIME_SIZED = "runtime_sized"
+
+
 class OutputStorage(IntEnum):
     """Host materialization requested for a producer output."""
 
@@ -45,6 +52,22 @@ class RecordType(IntEnum):
     PER_EXECUTION = 2
 
 
+def plain_eager_execution() -> bool:
+    """Whether nothing traces or observes this call.
+
+    False under torch.compile or torch.jit tracing, an enabled autograd
+    profiler, or CUDA stream capture. Fast paths that skip nn.Module call
+    machinery or operator dispatch, or that replace eager ops, run only when
+    this is True, so tracing and profiling always see the original path.
+    """
+    return not (
+        torch.autograd.profiler._is_profiler_enabled
+        or torch.compiler.is_compiling()
+        or torch._C._get_tracing_state() is not None
+        or (torch.cuda.is_available() and torch.cuda.is_current_stream_capturing())
+    )
+
+
 @dataclass(frozen=True, slots=True)
 class HookOutput:
     """One tensor output and any device tensors consumed by its transport."""
@@ -58,6 +81,16 @@ class HookOutput:
         object.__setattr__(self, "producer_meta", tuple(self.producer_meta))
         if not all(isinstance(item, torch.Tensor) for item in self.producer_meta):
             raise TypeError("HookOutput producer metadata must contain only tensors")
+
+    @classmethod
+    def _trusted(
+        cls, tensor: torch.Tensor, producer_meta: tuple[torch.Tensor, ...],
+    ) -> "HookOutput":
+        """Integration-owned constructor for already validated tensors."""
+        output = object.__new__(cls)
+        object.__setattr__(output, "tensor", tensor)
+        object.__setattr__(output, "producer_meta", producer_meta)
+        return output
 
 
 @dataclass(frozen=True, slots=True)
@@ -78,6 +111,7 @@ class TransportSpec:
     output_shape: tuple[int, ...] | None = None
     row_bytes: int | None = None
     feature_bytes: int | None = None
+    sizing_mode: OutputSizingMode = OutputSizingMode.KNOWN_BEFORE_EXECUTION
 
     def __post_init__(self) -> None:
         if not self.name:
@@ -88,6 +122,8 @@ class TransportSpec:
             raise TypeError("storage must be an OutputStorage")
         if not isinstance(self.record_type, RecordType):
             raise TypeError("record_type must be a RecordType")
+        if not isinstance(self.sizing_mode, OutputSizingMode):
+            raise TypeError("sizing_mode must be an OutputSizingMode")
         if self.output_shape is not None:
             object.__setattr__(
                 self, "output_shape", tuple(int(dim) for dim in self.output_shape)
@@ -417,6 +453,8 @@ class HookPointV1(nn.Module):
 
 
 __all__ = [
+    "plain_eager_execution",
+    "OutputSizingMode",
     "HookOutput",
     "HookPointV1",
     "HookRuntime",

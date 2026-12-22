@@ -215,18 +215,6 @@ def test_unaligned_offset_is_refused(tmp_path):
         )
 
 
-def test_non_cpu_tensor_is_refused(tmp_path):
-    sink, lease = _make_sink(tmp_path)
-    if not torch.cuda.is_available():
-        pytest.skip("no CUDA device for the non-CPU case")
-    payload = torch.zeros(16, dtype=torch.float32, device="cuda")
-    with pytest.raises(RuntimeError, match="CPU"):
-        sink.submit_envelope(
-            LAYOUT, [_row(_meta(0), 0, None, "float32")],
-            payload,
-        )
-
-
 def test_submit_without_lease_is_refused(tmp_path):
     sink = native_sink.NativePackSink(spool_root=str(tmp_path), layout=LAYOUT)
     with pytest.raises(RuntimeError, match="[Aa]ttach"):

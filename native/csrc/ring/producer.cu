@@ -29,6 +29,8 @@
 // pattern; the only differences are the byte count and the kernel
 // setup (none / scalar read / K-vector + prefix sum).
 
+#include <cstdio>
+#include "mask_shard_ranges.h"
 #include "producer.cuh"
 #include "payload_ring.cuh"
 #include "task_ring.cuh"
@@ -37,6 +39,8 @@
 
 #include <cuda_bf16.h>
 
+#include <algorithm>
+#include <atomic>
 #include <cstdint>
 #include <stdexcept>
 
@@ -600,19 +604,43 @@ __global__ void record_producer_segmented_pack_kernel(
 
     const uint64_t input_rows = feature_bytes == 0
         ? 0 : nbytes_upper / feature_bytes;
+
+    // Segment starts and prefix row offsets, clamped exactly as before, once
+    // per block in shared memory.
+    __shared__ uint64_t seg_start[SEGMENT_PACK_SHARED_SEGMENTS];
+    __shared__ uint64_t seg_prefix[SEGMENT_PACK_SHARED_SEGMENTS + 1];
+    const bool shared_segments = segment_count <= SEGMENT_PACK_SHARED_SEGMENTS;
     uint64_t total_rows = 0;
-    for (uint32_t segment = 0; segment < segment_count; ++segment) {
-        int64_t start = segment_start_dev_ptr[segment];
-        int64_t end = segment_end_dev_ptr[segment];
-        if (start < 0) start = 0;
-        if (end < start) end = start;
-        if (static_cast<uint64_t>(start) > input_rows) {
-            start = static_cast<int64_t>(input_rows);
+    if (shared_segments) {
+        for (uint32_t segment = threadIdx.x; segment < segment_count; segment += blockDim.x) {
+            int64_t start = segment_start_dev_ptr[segment];
+            int64_t end = segment_end_dev_ptr[segment];
+            if (start < 0) start = 0;
+            if (end < start) end = start;
+            if (static_cast<uint64_t>(start) > input_rows) start = static_cast<int64_t>(input_rows);
+            if (static_cast<uint64_t>(end) > input_rows) end = static_cast<int64_t>(input_rows);
+            seg_start[segment] = static_cast<uint64_t>(start);
+            seg_prefix[segment + 1] = static_cast<uint64_t>(end - start);
         }
-        if (static_cast<uint64_t>(end) > input_rows) {
-            end = static_cast<int64_t>(input_rows);
+        __syncthreads();
+        if (threadIdx.x == 0) {
+            seg_prefix[0] = 0;
+            for (uint32_t segment = 0; segment < segment_count; ++segment) {
+                seg_prefix[segment + 1] += seg_prefix[segment];
+            }
         }
-        total_rows += static_cast<uint64_t>(end - start);
+        __syncthreads();
+        total_rows = seg_prefix[segment_count];
+    } else {
+        for (uint32_t segment = 0; segment < segment_count; ++segment) {
+            int64_t start = segment_start_dev_ptr[segment];
+            int64_t end = segment_end_dev_ptr[segment];
+            if (start < 0) start = 0;
+            if (end < start) end = start;
+            if (static_cast<uint64_t>(start) > input_rows) start = static_cast<int64_t>(input_rows);
+            if (static_cast<uint64_t>(end) > input_rows) end = static_cast<int64_t>(input_rows);
+            total_rows += static_cast<uint64_t>(end - start);
+        }
     }
     if (total_rows > input_rows) total_rows = input_rows;
 
@@ -623,30 +651,71 @@ __global__ void record_producer_segmented_pack_kernel(
     const TwoSpan spans = payload_compute_spans(
         payload_head, ring.payload_cap, alloc_bytes);
 
-    for (uint64_t row = blockIdx.x; row < total_rows; row += gridDim.x) {
-        uint64_t remaining = row;
-        uint64_t source_row = 0;
-        for (uint32_t segment = 0; segment < segment_count; ++segment) {
-            int64_t start = segment_start_dev_ptr[segment];
-            int64_t end = segment_end_dev_ptr[segment];
-            if (start < 0) start = 0;
-            if (end < start) end = start;
-            if (static_cast<uint64_t>(start) > input_rows) {
-                start = static_cast<int64_t>(input_rows);
-            }
-            if (static_cast<uint64_t>(end) > input_rows) {
-                end = static_cast<int64_t>(input_rows);
-            }
-            const uint64_t length = static_cast<uint64_t>(end - start);
-            if (remaining < length) {
-                source_row = static_cast<uint64_t>(start) + remaining;
-                break;
-            }
-            remaining -= length;
+    if (shared_segments) {
+        // Grid-stride over fixed-size units of the packed output: coalesced like
+        // a contiguous copy. A unit never crosses a row (unit divides
+        // feature_bytes) or the ring wrap (unit divides len1), and both its
+        // source and destination addresses are aligned to it.
+        uintptr_t bits = reinterpret_cast<uintptr_t>(src) |
+                         reinterpret_cast<uintptr_t>(ring.payload_buf + spans.off1);
+        if (spans.len2 > 0) {
+            bits |= reinterpret_cast<uintptr_t>(ring.payload_buf + spans.off2) |
+                    static_cast<uintptr_t>(spans.len1);
         }
-        record_copy_row_block(
-            ring.payload_buf, spans, row * feature_bytes,
-            src + source_row * feature_bytes, feature_bytes);
+        uint64_t unit = 1;
+        if (feature_bytes % 16 == 0 && bits % 16 == 0) unit = 16;
+        else if (feature_bytes % 8 == 0 && bits % 8 == 0) unit = 8;
+        else if (feature_bytes % 4 == 0 && bits % 4 == 0) unit = 4;
+        const uint64_t units = actual_bytes / unit;
+        const uint64_t gtid = uint64_t(blockIdx.x) * blockDim.x + threadIdx.x;
+        const uint64_t stride = uint64_t(gridDim.x) * blockDim.x;
+        for (uint64_t u = gtid; u < units; u += stride) {
+            const uint64_t off = u * unit;
+            const uint64_t row = off / feature_bytes;
+            const uint64_t within = off - row * feature_bytes;
+            uint32_t lo = 0, hi = segment_count;  // largest seg with prefix[seg] <= row
+            while (hi - lo > 1) {
+                const uint32_t mid = (lo + hi) >> 1;
+                if (seg_prefix[mid] <= row) lo = mid; else hi = mid;
+            }
+            while (seg_prefix[lo + 1] <= row) ++lo;  // skip empty segments
+            const uint8_t* sp = src + (seg_start[lo] + (row - seg_prefix[lo])) * feature_bytes + within;
+            uint8_t* dp = off < spans.len1
+                ? ring.payload_buf + spans.off1 + off
+                : ring.payload_buf + spans.off2 + (off - spans.len1);
+            if (unit == 16) {
+                *reinterpret_cast<uint4*>(dp) = *reinterpret_cast<const uint4*>(sp);
+            } else if (unit == 8) {
+                *reinterpret_cast<uint2*>(dp) = *reinterpret_cast<const uint2*>(sp);
+            } else if (unit == 4) {
+                *reinterpret_cast<uint32_t*>(dp) = *reinterpret_cast<const uint32_t*>(sp);
+            } else {
+                *dp = *sp;
+            }
+        }
+    } else {
+        // More segments than fit in shared memory: row-by-row walk.
+        for (uint64_t row = blockIdx.x; row < total_rows; row += gridDim.x) {
+            uint64_t remaining = row;
+            uint64_t source_row = 0;
+            for (uint32_t segment = 0; segment < segment_count; ++segment) {
+                int64_t start = segment_start_dev_ptr[segment];
+                int64_t end = segment_end_dev_ptr[segment];
+                if (start < 0) start = 0;
+                if (end < start) end = start;
+                if (static_cast<uint64_t>(start) > input_rows) start = static_cast<int64_t>(input_rows);
+                if (static_cast<uint64_t>(end) > input_rows) end = static_cast<int64_t>(input_rows);
+                const uint64_t length = static_cast<uint64_t>(end - start);
+                if (remaining < length) {
+                    source_row = static_cast<uint64_t>(start) + remaining;
+                    break;
+                }
+                remaining -= length;
+            }
+            record_copy_row_block(
+                ring.payload_buf, spans, row * feature_bytes,
+                src + source_row * feature_bytes, feature_bytes);
+        }
     }
 
     __threadfence();
@@ -1293,6 +1362,20 @@ __global__ void producer_fused_kernel(
 // Host launchers
 // ---------------------------------------------------------------------------
 
+// The engine's producer_large_blocks setting (RingConfig, else
+// DMI_PRODUCER_LARGE_BLOCKS; 0 = unset) for a copy of up to nbytes, printed
+// once per engine at its first copy above PRODUCER_LARGE_COPY_BYTES.
+static uint32_t large_copy_blocks(const RingState& ring, uint64_t nbytes) {
+    if (nbytes > PRODUCER_LARGE_COPY_BYTES && ring.producer_large_blocks_printed &&
+        !ring.producer_large_blocks_printed->exchange(true)) {
+        if (ring.producer_large_blocks > 0)
+            std::fprintf(stderr, "DMI_EFFECTIVE_PRODUCER_LARGE_BLOCKS=%u\n", ring.producer_large_blocks);
+        else
+            std::fprintf(stderr, "DMI_EFFECTIVE_PRODUCER_LARGE_BLOCKS=unset (proportional grid)\n");
+    }
+    return ring.producer_large_blocks;
+}
+
 void launch_producer_static(
     const RingState& ring,
     const uint8_t*   d_src,
@@ -1300,7 +1383,8 @@ void launch_producer_static(
     uint32_t         hook_type,
     cudaStream_t     stream)
 {
-    const uint32_t n_blocks = producer_grid_blocks(nbytes);
+    const uint32_t n_blocks =
+        producer_large_grid_blocks(nbytes, large_copy_blocks(ring, nbytes));
     producer_static_kernel<<<n_blocks, PRODUCER_BLOCK_DIM, 0, stream>>>(
         ring, d_src, nbytes, hook_type);
 }
@@ -1314,7 +1398,8 @@ void launch_producer_prefix(
     uint32_t         hook_type,
     cudaStream_t     stream)
 {
-    const uint32_t n_blocks = producer_grid_blocks(nbytes_upper);
+    const uint32_t n_blocks = producer_large_grid_blocks(
+        nbytes_upper, large_copy_blocks(ring, nbytes_upper));
     producer_prefix_kernel<<<n_blocks, PRODUCER_BLOCK_DIM, 0, stream>>>(
         ring, d_src, nbytes_upper, row_count_dev_ptr, row_bytes, hook_type);
 }
@@ -1329,7 +1414,8 @@ void launch_producer_chunked(
     cudaStream_t     stream)
 {
     // A multiple of K (clean block-to-chunk partition) within the cap.
-    const uint32_t n_blocks = producer_chunked_grid_blocks(nbytes_upper, K);
+    const uint32_t n_blocks = producer_large_chunked_grid_blocks(
+        nbytes_upper, K, large_copy_blocks(ring, nbytes_upper));
     producer_chunked_kernel<<<n_blocks, PRODUCER_BLOCK_DIM, 0, stream>>>(
         ring, d_src, nbytes_upper, chunk_bytes_dev_ptr, K, hook_type);
 }
@@ -1507,7 +1593,8 @@ void launch_record_producer_static(
     const int32_t*   emit_gate,
     int32_t          emit_value,
     cudaStream_t     stream) {
-    const uint32_t blocks = producer_grid_blocks(nbytes);
+    const uint32_t blocks =
+        producer_large_grid_blocks(nbytes, large_copy_blocks(ring, nbytes));
     record_producer_static_kernel<<<blocks, PRODUCER_BLOCK_DIM, 0, stream>>>(
         ring, d_src, nbytes, emit_gate, emit_value);
 }
@@ -1525,7 +1612,8 @@ void launch_record_producer_prefix(
         throw std::invalid_argument(
             "record prefix producer requires positive row bytes");
     }
-    const uint32_t blocks = producer_grid_blocks(nbytes_upper);
+    const uint32_t blocks = producer_large_grid_blocks(
+        nbytes_upper, large_copy_blocks(ring, nbytes_upper));
     record_producer_prefix_kernel<<<blocks, PRODUCER_BLOCK_DIM, 0, stream>>>(
         ring, d_src, nbytes_upper, row_count_dev_ptr, row_bytes,
         emit_gate, emit_value);
@@ -1545,8 +1633,8 @@ void launch_record_producer_chunked(
         throw std::invalid_argument(
             "record chunked producer requires a valid evenly divided chunk count");
     }
-    const uint32_t blocks =
-        producer_chunked_grid_blocks(nbytes_upper, chunk_count);
+    const uint32_t blocks = producer_large_chunked_grid_blocks(
+        nbytes_upper, chunk_count, large_copy_blocks(ring, nbytes_upper));
     record_producer_chunked_kernel<<<blocks, PRODUCER_BLOCK_DIM, 0, stream>>>(
         ring, d_src, nbytes_upper, chunk_bytes_dev_ptr, chunk_count,
         emit_gate, emit_value);
@@ -1592,15 +1680,183 @@ void launch_record_producer_segmented_pack(
         throw std::invalid_argument(
             "record segmented producer requires positive segment count and feature bytes");
     }
-    uint64_t max_rows = feature_bytes == 0 ? 0 : nbytes_upper / feature_bytes;
-    if (max_rows == 0) max_rows = 1;
-    const uint32_t blocks = static_cast<uint32_t>(
-        max_rows < RECORD_PACK_MAX_BLOCKS ? max_rows : RECORD_PACK_MAX_BLOCKS);
+    // Shared-segment path (segment_count <= SEGMENT_PACK_SHARED_SEGMENTS): one
+    // thread per 16-byte unit of the largest possible selection, capped.
+    // Row-walk path: one block per output row, capped.
+    uint64_t blocks64;
+    if (segment_count <= SEGMENT_PACK_SHARED_SEGMENTS) {
+        const uint64_t threads_needed = nbytes_upper / 16 + 1;
+        blocks64 = (threads_needed + PRODUCER_BLOCK_DIM - 1) / PRODUCER_BLOCK_DIM;
+    } else {
+        blocks64 = nbytes_upper / feature_bytes;
+        if (blocks64 == 0) blocks64 = 1;
+    }
+    if (blocks64 > RECORD_PACK_MAX_BLOCKS) blocks64 = RECORD_PACK_MAX_BLOCKS;
+    const uint32_t blocks = static_cast<uint32_t>(blocks64);
     record_producer_segmented_pack_kernel<<<
         blocks, PRODUCER_BLOCK_DIM, 0, stream>>>(
         ring, d_src, nbytes_upper, segment_start_dev_ptr,
         segment_end_dev_ptr, segment_count, feature_bytes,
         emit_gate, emit_value);
+}
+
+
+// ---------------------------------------------------------------------------
+// mask_shard_segment_ranges -- segment ranges of selected row shards in a
+// column-major (stable) permutation of a [rows, cols] boolean mask.
+//
+// Rows of column c appear in increasing row order inside column c's block, and
+// blocks follow column order. For selected shard k (rows [id_k*L, (id_k+1)*L)),
+// column c's rows form one contiguous segment:
+//   start[c*count+k] = block_start(c) + #{r < id_k*L : mask[r,c]}
+//   end  [c*count+k] = start + #{id_k*L <= r < (id_k+1)*L : mask[r,c]}
+// counts[c] = sum_k (end - start). One block; no host synchronization.
+// ---------------------------------------------------------------------------
+__global__ void mask_shard_segment_ranges_kernel(
+    const bool* mask, int64_t rows, int64_t cols, int64_t shard_rows,
+    ShardSelection selection, int64_t* starts, int64_t* ends, int64_t* counts) {
+    extern __shared__ int32_t partial[];  // [groups][cols][1 + 2*count], per-group counts
+    const int count = selection.count;
+    const int width = 1 + 2 * count;
+    const int groups = blockDim.x / static_cast<int>(cols);
+    const int c = threadIdx.x % static_cast<int>(cols);
+    const int g = threadIdx.x / static_cast<int>(cols);
+    if (g < groups) {
+        int64_t total = 0;
+        int64_t before[MAX_SHARD_SELECTION] = {0};
+        int64_t within[MAX_SHARD_SELECTION] = {0};
+        for (int64_t r = g; r < rows; r += groups) {
+            const int64_t v = mask[r * cols + c] ? 1 : 0;
+            total += v;
+            for (int k = 0; k < count; ++k) {
+                const int64_t lo = selection.ids[k] * shard_rows;
+                if (r < lo) before[k] += v;
+                else if (r < lo + shard_rows) within[k] += v;
+            }
+        }
+        int32_t* slot = partial + (static_cast<int64_t>(g) * cols + c) * width;
+        slot[0] = static_cast<int32_t>(total);
+        for (int k = 0; k < count; ++k) {
+            slot[1 + k] = static_cast<int32_t>(before[k]);
+            slot[1 + count + k] = static_cast<int32_t>(within[k]);
+        }
+    }
+    __syncthreads();
+    // One thread per column sums its groups; thread 0 then only scans the
+    // column totals for the block starts.
+    __shared__ int64_t col_total[1024];
+    __shared__ int64_t col_start[1024];
+    int64_t sums[1 + 2 * MAX_SHARD_SELECTION] = {0};
+    if (g == 0) {
+        for (int gg = 0; gg < groups; ++gg) {
+            const int32_t* slot = partial + (static_cast<int64_t>(gg) * cols + c) * width;
+            for (int j = 0; j < width; ++j) sums[j] += slot[j];
+        }
+        col_total[c] = sums[0];
+    }
+    __syncthreads();
+    if (threadIdx.x == 0) {
+        int64_t block_start = 0;
+        for (int64_t col = 0; col < cols; ++col) {
+            col_start[col] = block_start;
+            block_start += col_total[col];
+        }
+    }
+    __syncthreads();
+    if (g == 0) {
+        int64_t selected = 0;
+        for (int k = 0; k < count; ++k) {
+            const int64_t start = col_start[c] + sums[1 + k];
+            starts[static_cast<int64_t>(c) * count + k] = start;
+            ends[static_cast<int64_t>(c) * count + k] = start + sums[1 + count + k];
+            selected += sums[1 + count + k];
+        }
+        counts[c] = selected;
+    }
+}
+
+namespace {
+
+// Largest dynamic shared memory the launcher below can request: one group of
+// 1024 columns with MAX_SHARD_SELECTION shards (a launch with more than one
+// group stays within the 32 KiB cap below).
+constexpr int kMaskShardMaxDynamicSmem =
+    1024 * (1 + 2 * static_cast<int>(MAX_SHARD_SELECTION)) * static_cast<int>(sizeof(int32_t));
+
+// The opt-in limit is a per-kernel, per-device attribute shared by every
+// stream and thread.  Setting it per call with the call's own size lets a
+// concurrent narrower call lower it between a wider call's set and launch, so
+// it is raised once per device, to the launcher's maximum or the device's
+// opt-in maximum if that is smaller, and never lowered.  The value depends
+// only on the device, so threads racing to configure it write the same limit.
+// A larger limit only permits larger launches: each launch still allocates
+// exactly its own dynamic shared memory.
+constexpr int kMaskShardMaxDevices = 64;
+std::atomic<int> g_mask_shard_smem_limit[kMaskShardMaxDevices] = {};
+
+void throw_mask_shard_smem_error(cudaError_t err) {
+    throw std::runtime_error(std::string("mask_shard_segment_ranges shared memory: ") +
+                             cudaGetErrorString(err));
+}
+
+// Returns the dynamic shared memory limit configured for the current device.
+int mask_shard_max_dynamic_smem() {
+    int device = 0;
+    cudaError_t err = cudaGetDevice(&device);
+    if (err != cudaSuccess) throw_mask_shard_smem_error(err);
+    const bool cached = device >= 0 && device < kMaskShardMaxDevices;
+    if (cached) {
+        const int limit = g_mask_shard_smem_limit[device].load(std::memory_order_acquire);
+        if (limit != 0) return limit;
+    }
+    int optin = 0;
+    cudaFuncAttributes attrs{};
+    err = cudaDeviceGetAttribute(&optin, cudaDevAttrMaxSharedMemoryPerBlockOptin, device);
+    if (err == cudaSuccess) err = cudaFuncGetAttributes(&attrs, mask_shard_segment_ranges_kernel);
+    if (err != cudaSuccess) throw_mask_shard_smem_error(err);
+    const int limit = std::min(kMaskShardMaxDynamicSmem,
+                               optin - static_cast<int>(attrs.sharedSizeBytes));
+    err = cudaFuncSetAttribute(mask_shard_segment_ranges_kernel,
+                               cudaFuncAttributeMaxDynamicSharedMemorySize, limit);
+    if (err != cudaSuccess) throw_mask_shard_smem_error(err);
+    if (cached) g_mask_shard_smem_limit[device].store(limit, std::memory_order_release);
+    return limit;
+}
+
+}  // namespace
+
+void launch_mask_shard_segment_ranges(
+    const bool* mask, int64_t rows, int64_t cols, int64_t shard_rows,
+    const ShardSelection& selection, int64_t* starts, int64_t* ends,
+    int64_t* counts, cudaStream_t stream) {
+    if (rows < 0 || rows > INT32_MAX || cols <= 0 || cols > 1024 || selection.count <= 0 ||
+        selection.count > static_cast<int32_t>(MAX_SHARD_SELECTION)) {
+        throw std::invalid_argument(
+            "mask_shard_segment_ranges requires 1 <= cols <= 1024 and 1 <= shard count <= 8");
+    }
+    const int64_t width = 1 + 2 * static_cast<int64_t>(selection.count);
+    int64_t groups = 1024 / cols;
+    const int64_t smem_cap = 32 * 1024;  // plus 16 KiB static per-column tables
+    while (groups > 1 && groups * cols * width * 4 > smem_cap) --groups;
+    const size_t smem = static_cast<size_t>(groups * cols * width) * sizeof(int32_t);
+    if (smem > static_cast<size_t>(smem_cap)) {
+        // Only very wide masks with several shards exceed the default limit.
+        const int limit = mask_shard_max_dynamic_smem();
+        if (smem > static_cast<size_t>(limit)) {
+            throw std::runtime_error(
+                "mask_shard_segment_ranges needs " + std::to_string(smem) +
+                " bytes of dynamic shared memory; this device allows " +
+                std::to_string(limit));
+        }
+    }
+    mask_shard_segment_ranges_kernel<<<1, static_cast<uint32_t>(groups * cols), smem, stream>>>(
+        mask, rows, cols, shard_rows, selection, starts, ends, counts);
+    const cudaError_t err = cudaGetLastError();
+    if (err != cudaSuccess) {
+        throw std::runtime_error(std::string("mask_shard_segment_ranges launch failed: ") +
+                                 cudaGetErrorString(err) + " threads=" +
+                                 std::to_string(groups * cols) + " smem=" + std::to_string(smem));
+    }
 }
 
 }  // namespace ring

@@ -158,6 +158,14 @@ try:
     ) -> None:
         return None
 
+    @torch.library.register_fake("ring::advance_boundary")
+    def _advance_boundary_fake(
+        ring_payload: torch.Tensor,
+        device_packed_progress: torch.Tensor,
+        cpu_visible_packed_progress: torch.Tensor,
+    ) -> None:
+        return None
+
     del _ne
 except Exception:
     pass
@@ -236,6 +244,37 @@ class RingTransport:
         # the min is computed once per transport and every HookPoint reuses
         # it instead of answering the same pybind pair per active hook.
         self._effective_cap: Optional[int] = None
+        self._d2h_window_marker = None
+        self._d2h_window_pattern_defined = False
+        self._d2h_window_device_progress: Optional[torch.Tensor] = None
+        self._d2h_window_cpu_visible_progress: Optional[torch.Tensor] = None
+        window_enabled = getattr(
+            ring_engine, "_recurring_d2h_windows_enabled", None
+        )
+        if window_enabled is not None and bool(window_enabled()):
+            # Keyed by the bound enum rather than its current numeric value:
+            # a reordered or extended D2HWindowProgressKind would otherwise
+            # bind the wrong kernel silently.  Imported here so a module-level
+            # attribute access does not force the extension load at import.
+            from . import native as _native
+
+            marker_registry = {
+                int(_native.D2HWindowProgressKind.PACKED_VERSION_COUNTER):
+                    torch.ops.ring.advance_boundary.default,
+            }
+            marker_kind = int(ring_engine._d2h_window_progress_kind())
+            try:
+                self._d2h_window_marker = marker_registry[marker_kind]
+            except KeyError as exc:
+                raise RuntimeError(
+                    f"unsupported D2H window progress kind: {marker_kind}"
+                ) from exc
+            self._d2h_window_device_progress = (
+                ring_engine._d2h_window_device_progress_tensor()
+            )
+            self._d2h_window_cpu_visible_progress = (
+                ring_engine._d2h_window_cpu_visible_progress_tensor()
+            )
 
         # Current step context -- set before each forward pass
         self._current_model_id: Optional[str] = None
@@ -622,12 +661,83 @@ class RingTransport:
 
         if hasattr(self, "_record_schema"):
             raise RuntimeError("record schema is already configured")
+        from .native import _load_extension
+
+        compiled = _load_extension()._compile_record_schema(schema)
         self._record_schema = schema
+        self._compiled_record_schema = compiled
 
-    def reserve_record(self, reservation_items: Any) -> int:
-        """Reserve ordered encoded-record producer entries."""
+    def _compile_record_layout(self, layout: str, varying: tuple[int, ...], payload: int) -> Any:
+        from .native import _load_extension
 
-        return int(self._ring_engine.reserve_record(tuple(reservation_items)))
+        return _load_extension()._compile_record_layout(
+            self._compiled_record_schema, layout, varying, payload,
+        )
+
+    def _bind_record_output_ids(self, output_ids: set[int]) -> None:
+        """Check native record packets against this live set of bound ids."""
+
+        from .native import _load_extension
+
+        _load_extension()._bind_record_output_ids(self._compiled_record_schema, output_ids)
+
+    def define_d2h_window_pattern(
+        self,
+        *,
+        period: int,
+        windows: Any,
+        initial_counter: Optional[int] = None,
+    ) -> bool:
+        """Return whether a recurring-window pattern was accepted."""
+
+        if self._d2h_window_marker is None:
+            raise RuntimeError("recurring D2H windows are not enabled")
+        accepted = bool(
+            self._ring_engine.define_d2h_window_pattern(
+                int(period), tuple(windows), initial_counter
+            )
+        )
+        if accepted:
+            self._d2h_window_pattern_defined = True
+        return accepted
+
+    def set_d2h_window_suspended(self, suspended: bool, *, timeout_s: float = 600.0) -> None:
+        """Suspend without flushing; resume after checked D2H-only completion."""
+        import math
+
+        if not math.isfinite(timeout_s) or timeout_s <= 0:
+            raise ValueError("D2H policy timeout must be finite and positive")
+        if self._d2h_window_marker is None:
+            raise RuntimeError("recurring D2H windows are not enabled")
+        completed = self._ring_engine.set_d2h_window_suspended(
+            bool(suspended), max(1, math.ceil(timeout_s * 1000)))
+        # A resume that timed out on the sink latched a capture failure;
+        # the runtime's failure_policy decides whether the caller sees it.
+        if (completed is False
+                and self._ring_engine.capture_status()["failure_policy"] == "raise"):
+            raise TimeoutError("timed out resuming recurring D2H windows")
+
+    def advance_boundary(self) -> None:
+        """Publish one ordered framework boundary."""
+
+        if self._d2h_window_marker is None:
+            raise RuntimeError("recurring D2H windows are not enabled")
+        if not self._d2h_window_pattern_defined:
+            raise RuntimeError("a D2H window pattern has not been defined")
+        assert self._d2h_window_device_progress is not None
+        assert self._d2h_window_cpu_visible_progress is not None
+        self._d2h_window_marker(
+            self._ring_payload,
+            self._d2h_window_device_progress,
+            self._d2h_window_cpu_visible_progress,
+        )
+
+    def reserve_and_submit_records(
+        self, reservation_items: Any, descriptors: Any, *, submit_oversized: bool,
+    ) -> int:
+        return int(self._ring_engine.reserve_and_submit_records(
+            reservation_items, descriptors, self._compiled_record_schema, submit_oversized,
+        ))
 
     def begin_record_step(self) -> None:
         """Start a record step: a fresh stall budget for the next
@@ -640,13 +750,6 @@ class RingTransport:
         (see RecordRuntime.allow_flush_step)."""
 
         self._ring_engine.allow_flush_step()
-
-    def push_record_descriptors(self, descriptors: Any) -> None:
-        """Publish descriptors in the exact order of their producer tasks."""
-
-        self._ring_engine.push_record_descriptors(
-            tuple(descriptors), self._record_schema
-        )
 
     def submit_record_cpu_direct(self, output: Any, entry: Any) -> None:
         """Materialize one oversized physical output and submit it directly."""

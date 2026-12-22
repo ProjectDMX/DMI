@@ -13,7 +13,8 @@
   so every machine builds what the CUDA-free CI runner builds.
 * tests/native/test_buffer_pool_failure.cpp -- BufferPool::acquire with each
   of its allocations failed in turn: std::bad_alloc propagates and the block
-  returns to the pool exactly once.
+  returns to the pool exactly once.  A failed allocation on a block's return
+  frees the block and leaves the idle bytes unchanged.
 * tests/native/test_batch_queue_shared_eviction.cpp -- BatchQueue eviction
   with views of a shared allocation frees only what the remaining references
   release, and evicts nothing unless the arrival is then admitted.
