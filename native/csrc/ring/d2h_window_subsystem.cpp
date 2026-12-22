@@ -84,9 +84,10 @@ bool RecurringD2HWindowSubsystem::define_pattern(
     std::optional<uint64_t> initial_counter, cudaStream_t framework_stream,
     DrainPauseControl& drain_pause) {
     const uint64_t counter = initial_counter.value_or(0);
-    if (counter >= D2HWindowPackedProgressLayout::kCounterLimit) {
+    if (counter >= D2HWindowPackedProgressLayout::kCounterExhausted) {
         throw std::invalid_argument(
-            "D2H window initial counter is outside the packed counter domain");
+            "D2H window initial counter must be below the exhausted packed counter "
+            "2**48 - 1");
     }
     D2HWindowPatternMatcher validation(period, windows);
 

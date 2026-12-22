@@ -683,6 +683,9 @@ void RecordP2PThread::start() {
 
 void RecordP2PThread::stop() {
     if (thread_.joinable()) thread_.join();
+    // The copy workers serve only the joined loop thread; join them too, so
+    // a stopped engine that is still referenced keeps no idle workers.
+    copy_workers_.reset();
 }
 
 void RecordP2PThread::loop() {

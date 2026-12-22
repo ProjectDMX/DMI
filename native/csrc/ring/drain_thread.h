@@ -245,7 +245,8 @@ private:
     // Without a deadline each batch waits for staging as long as it takes.
     // With one (a window resume), a batch whose staging wait reaches the
     // deadline or stop() stays pending, *abandoned is set and the flush
-    // returns.
+    // returns.  Returns whether it freed any task slot (a batch of empty
+    // records frees slots without moving payload bytes).
     bool do_full_flush(std::chrono::steady_clock::time_point deadline =
                            std::chrono::steady_clock::time_point::max(),
                        bool* abandoned = nullptr);

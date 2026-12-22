@@ -12,7 +12,12 @@ namespace {
 __global__ void advance_d2h_window_boundary_kernel(
     D2HWindowPackedProgressLayout::Word* device_packed_progress,
     D2HWindowPackedProgressLayout::Word* cpu_visible_packed_progress) {
-    const auto next = *device_packed_progress + 1;
+    const auto current = *device_packed_progress;
+    if (D2HWindowPackedProgressLayout::counter(current) ==
+        D2HWindowPackedProgressLayout::kCounterExhausted) {
+        return;  // Saturated: already published, and the version must not change.
+    }
+    const auto next = current + 1;
     *device_packed_progress = next;
     cuda::atomic_ref<D2HWindowPackedProgressLayout::Word, cuda::thread_scope_system>
         published(*cpu_visible_packed_progress);

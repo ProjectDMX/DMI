@@ -250,6 +250,10 @@ class RecordRuntime(Generic[MetadataT]):
         self._output_name_to_id: dict[str, int] = {}
         self._output_specs_by_name: dict[str, Any] = {}
         self._bound_output_ids: set[int] = set()
+        if self._native_encode is not None:
+            # Native packets skip _encode; the transport checks them against
+            # this set and their reservation item's entry before reserving.
+            transport._bind_record_output_ids(self._bound_output_ids)
         self._bound_hooks: set[int] = set()
         self._device_gated_output_ids: set[int] = set()
 
@@ -493,11 +497,11 @@ class RecordRuntime(Generic[MetadataT]):
                 ):
                     raise ValueError("IDENTITY reservation cannot be smaller than actual bytes")
             return tuple(
-                (size, self._needs_reclaim(entry, size))
+                (size, self._needs_reclaim(entry, size), entry)
                 for entry, size in zip(entries, reservation_bytes)
             )
         return tuple(
-            (entry.aligned_reservation_bytes, self._needs_reclaim(entry))
+            (entry.aligned_reservation_bytes, self._needs_reclaim(entry), entry)
             for entry in entries
         )
 

@@ -234,3 +234,143 @@ def test_native_submissions_keep_conversion_checks_and_owned_rows():
         assert _stored_keys_then_drop(clickhouse_driver, host, table) == [0, 1, 2]
     finally:
         host.stop(False, 10.0)
+
+
+class _NativeSliceFormat:
+    """One record per output whose payload slice is sized from the entry's
+    declared output shape, through the native packet encoder."""
+
+    schema = RecordSchema((RecordLayout(
+        name="rows", table="rows",
+        columns=(RecordColumn("tag", RecordCellType.STRING),
+                 RecordColumn("batch", RecordCellType.INT64),
+                 RecordColumn("microbatch", RecordCellType.INT32),
+                 RecordColumn("payload", RecordCellType.TENSOR, dtype_column="dtype",
+                              shape_column="shape", bytes_column="bytes")),
+        primary_key=("tag",), order_by=("tag",),
+    ),))
+
+    @staticmethod
+    def _nbytes(entry):
+        count = 1
+        for dim in entry.output_shape:
+            count *= dim
+        return count * entry.element_size
+
+    def encode(self, metadata, entry):
+        return RecordDescriptor("rows", ((metadata, 0, 0, PayloadSlice(
+            nbytes=self._nbytes(entry), dtype=entry.dtype, shape=entry.output_shape)),),
+            output_id=entry.output_id)
+
+    def _bind_native_encoder(self, transport):
+        layout = transport._compile_record_layout("rows", (0,), 3)
+        return lambda metadata, entry: (layout, [0, 0], [(
+            (metadata,), 0, self._nbytes(entry), entry.dtype, list(entry.output_shape))],
+            entry.output_id)
+
+
+class _EntryHookRuntime:
+    """Emits each hook output eagerly; ``spec``/``output_id`` override the
+    hook's own for the next call."""
+
+    def __init__(self, runtime):
+        self.runtime = runtime
+        self.tag = None
+        self.spec = None
+        self.output_id = None
+
+    def should_emit(self, hook):
+        return True
+
+    def prepare_output(self, *, hook, output_index, output_id, output_spec, output):
+        from dmi.hooks.producer_plan import ProducerPlanEntry
+
+        entry = ProducerPlanEntry.from_output(
+            output_id=self.output_id if self.output_id is not None else output_id,
+            output_spec=self.spec or output_spec, output=output)
+        self.spec = self.output_id = None
+        return self.runtime.emit_output(entry, self.tag, output)
+
+
+@pytest.mark.gpu
+@require_cuda()
+@require_native_backend()
+@pytest.mark.parametrize("debug", [False, True])
+def test_native_packets_are_checked_at_the_hook_like_python_descriptors(
+        tmp_path, monkeypatch, debug):
+    import json
+
+    from dmi.hooks import point as hook_point
+    from dmi.hooks.record import HookOutput, HookPointV1, HookSpecV1, TransportSpec
+    from dmi.api.v1 import MonitoringEngine, RingConfig
+
+    monkeypatch.setattr(hook_point, "_MONITORING_DEBUG", debug)
+    fmt = _NativeSliceFormat()
+    sink = native._load_extension()._TestingRecordSink(fmt.schema, str(tmp_path), 0)
+    config = RingConfig()
+    config.task_ring_entries = 8
+    config.payload_ring_bytes = 4096
+    config.pinned_staging_bytes = 4096
+    engine = MonitoringEngine(model_id="native-packet-checks", ring_config=config)
+    try:
+        runtime = engine.create_record_runtime(fmt, record_sink=sink)
+        assert runtime._native_encode is not None
+        hook_runtime = _EntryHookRuntime(runtime)
+        hook = HookPointV1(HookSpecV1("h", (TransportSpec("x"),)))
+        runtime.bind_hook(hook, hook_runtime=hook_runtime)
+
+        def emit(tag, *, spec=None, output_id=None):
+            hook_runtime.tag, hook_runtime.spec, hook_runtime.output_id = tag, spec, output_id
+            hook(HookOutput(torch.arange(4, dtype=torch.float32).view(1, 4).cuda()))
+
+        emit("before")
+        # A (1, 8) float32 slice needs 32 bytes; the (1, 4) output has 16.
+        with pytest.raises(ValueError, match="PayloadSlice exceeds producer reservation bound"):
+            emit("oversized", spec=TransportSpec("x", output_shape=(1, 8)))
+        with pytest.raises(ValueError, match="output_id 7 is not bound to this runtime"):
+            emit("unbound", output_id=7)
+        # Templates convert the same packets with the same checks.
+        from dmi.hooks.producer_plan import ProducerPlanEntry
+
+        templates = native._load_extension().RecordTemplates(runtime._transport._ring_engine)
+        schema = runtime._transport._compiled_record_schema
+        output = HookOutput(torch.zeros(1, 4).cuda())
+        for spec, output_id, error in (
+                (TransportSpec("x", output_shape=(1, 8)), hook._output_ids[0], "exceeds"),
+                (TransportSpec("x"), 7, "not bound")):
+            entry = ProducerPlanEntry.from_output(
+                output_id=output_id, output_spec=spec, output=output)
+            packet = runtime._native_encode("template", entry)
+            with pytest.raises(ValueError, match=error):
+                templates.add_template(runtime._reservation_items((entry,)), (packet,),
+                                       schema, 0, 1)
+        # The other per-entry checks of the Python path.
+        from dmi.hooks.record import OutputStorage
+
+        entry = ProducerPlanEntry.from_output(
+            output_id=hook._output_ids[0], output_spec=TransportSpec("x"), output=output)
+        layout, common, ((values, _, _, dtype, shape),), output_id = runtime._native_encode(
+            "template", entry)
+        scalar = ProducerPlanEntry.from_output(
+            output_id=output_id, output_spec=TransportSpec("x", storage=OutputStorage.SCALAR_FLOAT),
+            output=output)
+        for item, rows, packet_id, error in (
+                (entry, [(values, 0, 16, torch.float16, shape)], output_id, "dtype changed"),
+                (entry, [(values, 0, None, dtype, shape)] * 2, output_id, "at most one"),
+                (entry, [(values, 0, 16, dtype, shape)], output_id + 1, "does not match"),
+                (scalar, [(values, 0, 16, dtype, shape)], output_id, "storage")):
+            with pytest.raises(ValueError, match=error):
+                templates.add_template(runtime._reservation_items((item,)),
+                                       ((layout, common, rows, packet_id),), schema, 0, 1)
+        assert templates.add_template(runtime._reservation_items((entry,)),
+                                      ((layout, common, [(values, 0, 16, dtype, shape)], output_id),),
+                                      schema, 0, 1) == 0
+        # Nothing was reserved for the refused outputs: capture continues.
+        runtime.begin_step()
+        emit("after")
+        engine.flush_and_wait(10.0)
+    finally:
+        engine.close()
+    rows = [row for line in (tmp_path / "rank_00000" / "events.jsonl").read_text().splitlines()
+            for row in json.loads(line).get("rows", ())]
+    assert [(row["tag"], row["shape"]) for row in rows] == [("before", [1, 4]), ("after", [1, 4])]

@@ -629,7 +629,8 @@ bool DrainThread::do_full_flush(std::chrono::steady_clock::time_point deadline,
         }
         enqueue_d2h(flush_bytes);
         sync_stream();
-        moved_data = moved_data || flush_bytes != 0;
+        // Task slots were freed, even by records with no payload bytes.
+        moved_data = true;
         {
             std::lock_guard<std::mutex> lk(mgmt_mu_);
             cpu_payload_tail_committed_ = cpu_payload_tail_;

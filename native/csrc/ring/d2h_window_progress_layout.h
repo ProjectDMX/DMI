@@ -16,6 +16,11 @@ struct D2HWindowPackedProgressLayout {
     static constexpr unsigned kVersionShift = kCounterBits;
     static constexpr Word kCounterLimit = Word{1} << kCounterBits;
     static constexpr Word kCounterMask = kCounterLimit - 1;
+    // The boundary kernel saturates at this counter instead of carrying into
+    // the version bits, which would announce a version no pattern was
+    // installed for.  A pattern that reaches it has run out of boundaries, so
+    // an initial counter must be below it.
+    static constexpr Counter kCounterExhausted = kCounterMask;
     static constexpr Version kNoPatternVersion = 0;
     static constexpr Version kFirstPatternVersion = 1;
     static constexpr Version kMaxPatternVersion = std::numeric_limits<Version>::max();

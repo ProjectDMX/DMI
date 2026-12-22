@@ -4,7 +4,7 @@
 * tests/native/test_record_copy_threads.cpp -- delivered bytes for every
   thread count, size and staging split; config > env > defaults; invalid
   environment values rejected; the effective settings printed once per
-  record ring.
+  record ring; stop() joins the copy workers while the record ring lives.
 * The config fields default to 0 (not set) and reach the record ring's P2P
   thread through the Python ``RingConfig`` (GPU end to end).
 """

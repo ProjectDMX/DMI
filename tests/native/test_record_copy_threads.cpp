@@ -7,6 +7,9 @@
 //    value throws std::invalid_argument naming the variable.
 // 3. The effective settings are printed once per RecordP2PThread, at its
 //    first copied record; a thread that copies nothing prints nothing.
+// 4. stop() joins the copy workers while the RecordP2PThread stays alive (a
+//    closed engine still referenced by a runtime); a later parallel copy
+//    starts them again.
 //
 // Compiles the real p2p_thread.cpp and record_consumer.cpp against ATen (CPU
 // only), with the DrainThread stand-in of test_record_payload_pool.cpp.
@@ -234,12 +237,29 @@ void test_print_once_per_thread() {
           "print: a thread that copied nothing prints nothing");
 }
 
+void test_stop_joins_copy_workers() {
+    Harness h(3, 1 * MiB);
+    const at::Tensor src = source(3 * MiB, 2);
+    capture_stderr([&] { h.deliver(src, 0); });
+    check(h.p2p->copy_workers_ != nullptr, "stop: a parallel copy starts the workers");
+    h.p2p->stop();
+    check(h.p2p->copy_workers_ == nullptr, "stop: stop() joins the workers");
+    h.p2p->stop();
+    check(h.p2p->copy_workers_ == nullptr, "stop: a second stop() is a no-op");
+    const at::Tensor got = h.deliver(src, src.nbytes() / 2);
+    check(got.defined() && at::equal(got, src), "stop: a copy after stop() delivers the bytes");
+    check(h.p2p->copy_workers_ != nullptr, "stop: a copy after stop() starts the workers again");
+    h.p2p->stop();
+    check(h.p2p->copy_workers_ == nullptr, "stop: stop() joins the restarted workers");
+}
+
 }  // namespace
 
 int main() {
     test_bytes();
     test_settings();
     test_print_once_per_thread();
+    test_stop_joins_copy_workers();
     if (g_failures) {
         std::cerr << g_failures << " failure(s)\n";
         return 1;

@@ -39,6 +39,8 @@
 
 #include <cuda_bf16.h>
 
+#include <algorithm>
+#include <atomic>
 #include <cstdint>
 #include <stdexcept>
 
@@ -1773,6 +1775,56 @@ __global__ void mask_shard_segment_ranges_kernel(
     }
 }
 
+namespace {
+
+// Largest dynamic shared memory the launcher below can request: one group of
+// 1024 columns with MAX_SHARD_SELECTION shards (a launch with more than one
+// group stays within the 32 KiB cap below).
+constexpr int kMaskShardMaxDynamicSmem =
+    1024 * (1 + 2 * static_cast<int>(MAX_SHARD_SELECTION)) * static_cast<int>(sizeof(int32_t));
+
+// The opt-in limit is a per-kernel, per-device attribute shared by every
+// stream and thread.  Setting it per call with the call's own size lets a
+// concurrent narrower call lower it between a wider call's set and launch, so
+// it is raised once per device, to the launcher's maximum or the device's
+// opt-in maximum if that is smaller, and never lowered.  The value depends
+// only on the device, so threads racing to configure it write the same limit.
+// A larger limit only permits larger launches: each launch still allocates
+// exactly its own dynamic shared memory.
+constexpr int kMaskShardMaxDevices = 64;
+std::atomic<int> g_mask_shard_smem_limit[kMaskShardMaxDevices] = {};
+
+void throw_mask_shard_smem_error(cudaError_t err) {
+    throw std::runtime_error(std::string("mask_shard_segment_ranges shared memory: ") +
+                             cudaGetErrorString(err));
+}
+
+// Returns the dynamic shared memory limit configured for the current device.
+int mask_shard_max_dynamic_smem() {
+    int device = 0;
+    cudaError_t err = cudaGetDevice(&device);
+    if (err != cudaSuccess) throw_mask_shard_smem_error(err);
+    const bool cached = device >= 0 && device < kMaskShardMaxDevices;
+    if (cached) {
+        const int limit = g_mask_shard_smem_limit[device].load(std::memory_order_acquire);
+        if (limit != 0) return limit;
+    }
+    int optin = 0;
+    cudaFuncAttributes attrs{};
+    err = cudaDeviceGetAttribute(&optin, cudaDevAttrMaxSharedMemoryPerBlockOptin, device);
+    if (err == cudaSuccess) err = cudaFuncGetAttributes(&attrs, mask_shard_segment_ranges_kernel);
+    if (err != cudaSuccess) throw_mask_shard_smem_error(err);
+    const int limit = std::min(kMaskShardMaxDynamicSmem,
+                               optin - static_cast<int>(attrs.sharedSizeBytes));
+    err = cudaFuncSetAttribute(mask_shard_segment_ranges_kernel,
+                               cudaFuncAttributeMaxDynamicSharedMemorySize, limit);
+    if (err != cudaSuccess) throw_mask_shard_smem_error(err);
+    if (cached) g_mask_shard_smem_limit[device].store(limit, std::memory_order_release);
+    return limit;
+}
+
+}  // namespace
+
 void launch_mask_shard_segment_ranges(
     const bool* mask, int64_t rows, int64_t cols, int64_t shard_rows,
     const ShardSelection& selection, int64_t* starts, int64_t* ends,
@@ -1789,12 +1841,12 @@ void launch_mask_shard_segment_ranges(
     const size_t smem = static_cast<size_t>(groups * cols * width) * sizeof(int32_t);
     if (smem > static_cast<size_t>(smem_cap)) {
         // Only very wide masks with several shards exceed the default limit.
-        const cudaError_t attr = cudaFuncSetAttribute(
-            mask_shard_segment_ranges_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize,
-            static_cast<int>(smem));
-        if (attr != cudaSuccess) {
-            throw std::runtime_error(std::string("mask_shard_segment_ranges shared memory: ") +
-                                     cudaGetErrorString(attr));
+        const int limit = mask_shard_max_dynamic_smem();
+        if (smem > static_cast<size_t>(limit)) {
+            throw std::runtime_error(
+                "mask_shard_segment_ranges needs " + std::to_string(smem) +
+                " bytes of dynamic shared memory; this device allows " +
+                std::to_string(limit));
         }
     }
     mask_shard_segment_ranges_kernel<<<1, static_cast<uint32_t>(groups * cols), smem, stream>>>(

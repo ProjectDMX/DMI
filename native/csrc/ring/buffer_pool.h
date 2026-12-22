@@ -160,14 +160,20 @@ private:
     struct State {
         explicit State(uint64_t cap) : idle_cap_bytes(cap) {}
         // Return a block to its size class, or free it when over the idle
-        // cap or after the pool closed.
-        void release(void* ptr, uint64_t cap) {
+        // cap, after the pool closed, or when the free list cannot grow.
+        // Never throws: it runs in the block's deleter.
+        void release(void* ptr, uint64_t cap) noexcept {
             std::lock_guard<std::mutex> lk(mu);
             if (closed || idle_bytes + cap > idle_cap_bytes) {
                 std::free(ptr);
                 return;
             }
-            free_lists[cap].push_back(ptr);
+            try {
+                free_lists[cap].push_back(ptr);
+            } catch (...) {
+                std::free(ptr);
+                return;
+            }
             idle_bytes += cap;
         }
         mutable std::mutex mu;

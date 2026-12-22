@@ -581,7 +581,9 @@ runtime.advance_boundary()
 `period` and every window endpoint are boundary-counter values. Windows must
 be nonempty, sorted, non-overlapping half-open ranges satisfying
 `0 <= begin < end <= period`. `initial_counter` defaults to zero and may be
-provided when defining a new pattern version. Pattern definition and every
+provided when defining a new pattern version; it must be below `2**48 - 1`.
+The boundary counter stops at `2**48 - 1`: a pattern that reaches it returns
+to batched draining until a new pattern is defined. Pattern definition and every
 `advance_boundary()` call must use the same ordered framework CUDA stream.
 Define a pattern before the first boundary call and before CUDA Graph capture.
 The definition returns `True` when the pattern is queued. It returns `False`

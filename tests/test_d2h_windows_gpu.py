@@ -6,8 +6,8 @@
 * Enabled through ``MonitoringEngine(ring_config=...)`` +
   ``create_record_runtime``: records emitted across window boundaries are
   all delivered, byte for byte.
-* Ring-full waits count toward the batched fallback; oversized
-  reservations do not.
+* Ring-full waits count toward the batched fallback, also when the full
+  task ring holds only empty records; oversized reservations do not.
 * Pattern activation is logged only with ``debug_enabled``.
 * Suspending keeps delivering records (batched) and resuming returns to the
   active pattern; a terminal fallback is never left; invalid timeouts and
@@ -16,6 +16,12 @@
   ``RingEngine.request_flush()`` is refused on a ring with windows.
 * A resume that times out on a slow sink is a capture failure: the
   runtime's ``failure_policy`` decides, and windows stay suspended.
+* A boundary runs on the progress tensors' device when another device is
+  current.
+* The boundary counter saturates instead of carrying into the version: a
+  pattern that exhausts it returns to batched draining until a new pattern
+  is defined, and an initial counter without room for one boundary is
+  refused.
 """
 
 from __future__ import annotations
@@ -26,7 +32,7 @@ import time
 import pytest
 import torch
 
-from tests._requirements import require_cuda, require_native_backend
+from tests._requirements import require_cuda, require_gpus, require_native_backend
 
 pytestmark = [pytest.mark.gpu, pytest.mark.native_backend, require_cuda(),
               require_native_backend()]
@@ -247,6 +253,26 @@ def test_ring_full_waits_count_toward_the_batched_fallback():
         assert snapshot.capacity_forced_flush_count >= 2
         assert snapshot.mode == native.D2HWindowMode.ENABLED_FALLBACK
         assert len(run.target.copies) == 16
+    finally:
+        run.close()
+
+
+def test_a_task_ring_full_of_empty_records_counts_toward_the_fallback():
+    from dmi.transport import native
+
+    # 64 task slots and no further boundaries: empty records fill the task
+    # ring, and the flush that frees their slots moves no payload bytes.
+    run = _Run(payload_bytes=1 << 20, windows=_windows(threshold=1))
+    try:
+        run.activate(period=4, windows=[(0, 1)])
+        empty = torch.empty((0, 3), dtype=torch.float32).cuda()
+        for _ in range(129):
+            run.emit(empty)
+        run.engine.flush_and_wait(60.0)
+        snapshot = run.snapshot()
+        assert snapshot.capacity_forced_flush_count >= 1
+        assert snapshot.mode == native.D2HWindowMode.ENABLED_FALLBACK
+        assert len(run.target.copies) == 129
     finally:
         run.close()
 
@@ -474,4 +500,81 @@ def test_resume_timeout_on_a_slow_sink_follows_failure_policy(policy):
             assert ring.capture_status()["discarded_descriptors"] >= 1
     finally:
         target.gate.set()
+        run.close()
+
+
+COUNTER_BITS = 48
+COUNTER_EXHAUSTED = (1 << COUNTER_BITS) - 1
+
+
+def _progress(run):
+    """(version, counter) of the CPU-visible progress word."""
+    tensor = run.engine._ring_engine._d2h_window_cpu_visible_progress_tensor()
+    word = int(tensor.item()) & ((1 << 64) - 1)
+    return word >> COUNTER_BITS, word & COUNTER_EXHAUSTED
+
+
+def _wait_for_mode(run, mode):
+    deadline = time.monotonic() + 10.0
+    while run.snapshot().mode != mode:
+        assert time.monotonic() < deadline, run.snapshot().mode
+        time.sleep(0.001)
+
+
+@require_gpus(2)
+def test_a_boundary_runs_on_the_progress_device_when_another_device_is_current():
+    with torch.cuda.device(1):
+        run = _Run(payload_bytes=1 << 20, windows=_windows())
+    try:
+        with torch.cuda.device(1):
+            assert run.runtime.define_d2h_window_pattern(
+                period=4, windows=[(0, 2)], initial_counter=5)
+        with torch.cuda.device(0):
+            for _ in range(3):
+                run.runtime.advance_boundary()
+        torch.cuda.synchronize(1)
+        assert _progress(run) == (1, 8)
+    finally:
+        with torch.cuda.device(1):
+            run.close()
+
+
+def test_an_initial_counter_without_room_for_a_boundary_is_refused():
+    run = _Run(payload_bytes=1 << 20, windows=_windows())
+    try:
+        for counter in (COUNTER_EXHAUSTED, COUNTER_EXHAUSTED + 1):
+            with pytest.raises(ValueError, match="initial counter"):
+                run.runtime.define_d2h_window_pattern(
+                    period=4, windows=[(0, 2)], initial_counter=counter)
+    finally:
+        run.close()
+
+
+def test_an_exhausted_counter_keeps_the_version_and_leaves_window_mode():
+    from dmi.transport import native
+
+    run = _Run(payload_bytes=1 << 20, windows=_windows())
+    try:
+        assert run.runtime.define_d2h_window_pattern(
+            period=4, windows=[(0, 2)], initial_counter=COUNTER_EXHAUSTED - 1)
+        torch.cuda.synchronize()
+        _wait_for_mode(run, native.D2HWindowMode.ENABLED_ACTIVE)
+        # The first boundary reaches the last counter; later ones must not
+        # carry into the version, which no installed pattern would match.
+        run.runtime.advance_boundary()
+        torch.cuda.synchronize()
+        assert _progress(run) == (1, COUNTER_EXHAUSTED)
+        _wait_for_mode(run, native.D2HWindowMode.ENABLED_NO_PATTERN)
+        for _ in range(2):
+            run.runtime.advance_boundary()
+        torch.cuda.synchronize()
+        assert _progress(run) == (1, COUNTER_EXHAUSTED)
+        assert run.snapshot().mode == native.D2HWindowMode.ENABLED_NO_PATTERN
+        # A new pattern restarts the counter and window scheduling.
+        assert run.runtime.define_d2h_window_pattern(period=4, windows=[(0, 2)])
+        run.runtime.advance_boundary()
+        torch.cuda.synchronize()
+        assert _progress(run) == (2, 1)
+        _wait_for_mode(run, native.D2HWindowMode.ENABLED_ACTIVE)
+    finally:
         run.close()

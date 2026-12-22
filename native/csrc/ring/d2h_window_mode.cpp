@@ -27,6 +27,15 @@ void D2HWindowModeController::record_pattern_version_activation() noexcept {
     mode_.store(D2HWindowMode::ENABLED_ACTIVE, std::memory_order_release);
 }
 
+// The active pattern's counter saturated: stop scheduling windows until a new
+// pattern version activates.  Terminal fallback is left as it is.
+bool D2HWindowModeController::record_pattern_exhausted() noexcept {
+    D2HWindowMode expected = D2HWindowMode::ENABLED_ACTIVE;
+    return mode_.compare_exchange_strong(expected, D2HWindowMode::ENABLED_NO_PATTERN,
+                                         std::memory_order_acq_rel,
+                                         std::memory_order_acquire);
+}
+
 bool D2HWindowModeController::record_capacity_forced_flush(
     bool reset_accumulated_count) noexcept {
     if (mode() != D2HWindowMode::ENABLED_ACTIVE)

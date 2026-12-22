@@ -8,6 +8,7 @@
 #include "d2h_window_marker.h"
 
 #include <limits>
+#include <optional>
 
 // Active ring engine pointer. Set via ring_set_active_engine() from Python
 // activate()/deactivate(). Accessed only during CUDA graph CAPTURE (when this
@@ -671,8 +672,13 @@ void ring_advance_boundary_impl(
     TORCH_CHECK(device_packed_progress.device() ==
                     cpu_visible_packed_progress.device(),
                 "D2H window progress tensors must use the same CUDA device");
-    auto stream = at::cuda::getCurrentCUDAStream(
-        device_packed_progress.device().index());
+    // Launch on the progress tensors' device.  One device query on the
+    // common path; the guard switches and restores only on a mismatch.
+    const auto device = device_packed_progress.device();
+    std::optional<c10::cuda::CUDAGuard> device_guard;
+    if (c10::cuda::current_device() != device.index())
+        device_guard.emplace(device);
+    auto stream = at::cuda::getCurrentCUDAStream(device.index());
     ring::launch_d2h_window_boundary(
         reinterpret_cast<ring::D2HWindowPackedProgressLayout::Word*>(
             device_packed_progress.data_ptr<int64_t>()),

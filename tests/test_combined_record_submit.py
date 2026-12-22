@@ -71,6 +71,9 @@ class _Transport:
     def configure_record_schema(self, schema):
         self.schema = schema
 
+    def _bind_record_output_ids(self, output_ids):
+        self.bound_output_ids = output_ids
+
     def reserve_and_submit_records(self, items, descriptors, *, submit_oversized):
         self.calls.append((tuple(items), tuple(descriptors), submit_oversized))
         return int(self.result)
@@ -171,10 +174,15 @@ def test_native_encoder_is_used_unless_monitoring_debug(monkeypatch):
     runtime = RecordRuntime(transport, fmt)
     assert fmt.bound_to is transport
     entry, output = _bound(runtime)
+    # The transport checks native packets against the runtime's live bound ids
+    # and the entry carried in each reservation item.
+    assert transport.bound_output_ids is runtime._bound_output_ids
+    assert entry.output_id in transport.bound_output_ids
 
     monkeypatch.setattr(_hook_point, "_MONITORING_DEBUG", False)
     runtime.emit_output(entry, "m", output)
     assert transport.calls[-1][1] == (("native", "m", entry.output_id),)
+    assert transport.calls[-1][0] == ((entry.aligned_reservation_bytes, False, entry),)
 
     monkeypatch.setattr(_hook_point, "_MONITORING_DEBUG", True)
     runtime.emit_output(entry, "m", output)

@@ -301,6 +301,16 @@ std::optional<D2HWindowAdmission> RecurringD2HGrantController::poll(
         cached_progress_->version != current_bundle_->version) {
         return std::nullopt;
     }
+    if (cached_progress_->counter == D2HWindowPackedProgressLayout::kCounterExhausted) {
+        // The counter no longer advances, so no window can open or close:
+        // return to batched draining until a new pattern version activates.
+        if (mode_.record_pattern_exhausted()) {
+            std::fprintf(stderr, "[d2h_window] warning=counter-exhausted version=%u\n",
+                         static_cast<unsigned>(current_bundle_->version));
+            std::fflush(stderr);
+        }
+        return std::nullopt;
+    }
 
     observe_progress(*cached_progress_, now);
     const auto occurrence =

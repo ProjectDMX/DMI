@@ -193,7 +193,8 @@ private:
     const uint64_t copy_threads_;
     const uint64_t copy_parallel_min_bytes_;
     bool copy_settings_printed_ = false;
-    // Parallel-copy workers, created at the first parallel copy.
+    // Parallel-copy workers, created at the first parallel copy and joined
+    // by stop().
     std::unique_ptr<CopyWorkers> copy_workers_;
     // Payload buffers, recycled by reference count (buffer_pool.h); null
     // without a pool.  Payloads held by the sink may outlive it.

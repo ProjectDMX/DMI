@@ -43,6 +43,7 @@ class ProducerPlanEntry:
     record_type: RecordType
     reservation_upper_bytes: int
     task_count: int = 1
+    sizing_mode: OutputSizingMode = OutputSizingMode.KNOWN_BEFORE_EXECUTION
 
     def __post_init__(self) -> None:
         if self.output_id < 0:
@@ -93,7 +94,7 @@ class ProducerPlanEntry:
             transport_type=output_spec.transport_type,
             transport_args=ProducerPlanBuilder._transport_args(output_spec),
             storage=output_spec.storage, record_type=output_spec.record_type,
-            reservation_upper_bytes=upper_bytes,
+            reservation_upper_bytes=upper_bytes, sizing_mode=output_spec.sizing_mode,
         )
 
     @classmethod
@@ -127,6 +128,7 @@ class ProducerPlanEntry:
             dtype=tensor.dtype, transport_type=output_spec.transport_type,
             transport_args=transport_args, storage=output_spec.storage,
             record_type=output_spec.record_type, reservation_upper_bytes=upper_bytes,
+            sizing_mode=output_spec.sizing_mode,
         ), input_bytes
 
 
@@ -143,6 +145,12 @@ class ProducerPlan(_WeakrefablePlan):
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "entries", tuple(self.entries))
+        for entry in self.entries:
+            if entry.sizing_mode is OutputSizingMode.RUNTIME_SIZED:
+                raise ValueError(
+                    f"producer output_id {entry.output_id} is RUNTIME_SIZED; use eager "
+                    "execution instead of a CUDA-graph producer plan"
+                )
 
     @property
     def total_reservation_bytes(self) -> int:

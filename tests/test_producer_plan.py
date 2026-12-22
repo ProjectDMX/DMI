@@ -8,7 +8,7 @@ from dataclasses import replace
 
 from dmi.hooks.record import HookOutput, OutputSizingMode, TransportSpec, TransportType
 from dmi.hooks.producer_plan import (
-    ProducerPlanBuilder, ProducerPlanEntry, _align_up, _dtype_element_size,
+    ProducerPlan, ProducerPlanBuilder, ProducerPlanEntry, _align_up, _dtype_element_size,
 )
 
 pytestmark = pytest.mark.cpu
@@ -147,6 +147,24 @@ def test_runtime_sized_eager_entries_are_always_fresh_and_graphs_reject_them():
     assert [entry.aligned_reservation_bytes for entry in entries] == [
         131072, 131072, 32768, 131072]
     assert entries[0].input_shape == (128, 512)
+
+
+def test_runtime_sized_entries_stay_eager_and_are_refused_by_replay_plans():
+    spec = TransportSpec("ep_output", sizing_mode=OutputSizingMode.RUNTIME_SIZED)
+    output = HookOutput(torch.empty(4, 8, dtype=torch.float32))
+    entry = ProducerPlanEntry.from_output(output_id=100, output_spec=spec, output=output)
+    eager, _ = ProducerPlanEntry._from_eager_output(
+        output_id=100, output_spec=spec, output=output, transport_args=())
+    assert entry.sizing_mode is eager.sizing_mode is OutputSizingMode.RUNTIME_SIZED
+    for runtime_sized in (entry, eager):
+        with pytest.raises(ValueError, match="output_id 100 is RUNTIME_SIZED.*eager"):
+            ProducerPlan((runtime_sized,))
+    known = ProducerPlanEntry.from_output(
+        output_id=101, output_spec=TransportSpec("known"), output=output)
+    assert known.sizing_mode is OutputSizingMode.KNOWN_BEFORE_EXECUTION
+    with pytest.raises(ValueError, match="RUNTIME_SIZED"):
+        ProducerPlan((known, entry))
+    assert ProducerPlan((known,)).entries == (known,)
 
 
 def test_sizing_mode_requires_the_enum():

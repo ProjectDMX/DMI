@@ -13,11 +13,12 @@ from dmi.hooks.record import (
     HookOutput,
     HookPointV1,
     HookSpecV1,
+    OutputSizingMode,
     OutputStorage,
     TransportSpec,
     TransportType,
 )
-from dmi.hooks.producer_plan import ProducerPlan, ProducerPlanBuilder
+from dmi.hooks.producer_plan import ProducerPlan, ProducerPlanBuilder, ProducerPlanEntry
 from dmi.records import (
     PayloadSlice,
     RecordCellType,
@@ -150,7 +151,7 @@ def test_resolved_packed_reservations_do_not_mutate_the_entry(monitoring_debug):
     for size in (393216, 786432, 0):
         runtime._emit_prepared_output(entry, str(size), output, reservation_bytes=size)
     assert [event[1] for event in transport.events if event[0] == "reserve"] == [
-        ((393216, True),), ((786432, True),), ((0, True),)]
+        ((393216, True, entry),), ((786432, True, entry),), ((0, True, entry),)]
     assert entry.reservation_upper_bytes == original == 2097152
     assert [event[1][0].rows[0][0] for event in transport.events
             if event[0] == "descriptors"] == ["393216", "786432", "0"]
@@ -234,7 +235,7 @@ def test_eager_descriptor_is_published_after_reservation_before_producer():
     result = runtime.emit_output(entry, "batch-7", output)
 
     assert result is StepReservation.RESERVED
-    assert transport.events[0] == ("reserve", ((16, False),))
+    assert transport.events[0] == ("reserve", ((16, False, entry),))
     assert transport.events[1][0] == "descriptors"
     assert len(transport.events) == 2
 
@@ -259,9 +260,25 @@ def test_replay_encodes_complete_batch_before_descriptor_publication():
     result = runtime.prepare_replay(ProducerPlan((entry,)), ("fresh",))
 
     assert result is StepReservation.RESERVED
-    assert transport.events[0] == ("reserve", ((16, False),))
+    assert transport.events[0] == ("reserve", ((16, False, entry),))
     descriptor = transport.events[1][1][0]
     assert descriptor.rows[0][0] == "fresh"
+
+
+def test_runtime_sized_entry_emits_eagerly_but_cannot_be_replayed():
+    transport = _Transport()
+    runtime = RecordRuntime(transport, _Format())
+    spec = TransportSpec("out", sizing_mode=OutputSizingMode.RUNTIME_SIZED)
+    hook = HookPointV1(HookSpecV1("hook", (spec,)))
+    runtime.bind_hook(hook, hook_runtime=_HookRuntime())
+    output = HookOutput(torch.arange(4, dtype=torch.float32))
+    entry = ProducerPlanEntry.from_output(
+        output_id=hook._output_ids[0], output_spec=spec, output=output)
+
+    assert runtime.emit_output(entry, "eager", output) is StepReservation.RESERVED
+    with pytest.raises(ValueError, match="RUNTIME_SIZED"):
+        runtime.prepare_replay(ProducerPlan((entry,)), ("replay",))
+    assert [event[0] for event in transport.events] == ["reserve", "descriptors"]
 
 
 def test_capture_disabled_skips_eager_and_replay_until_reenabled():
@@ -296,7 +313,7 @@ def test_replay_publishes_one_empty_descriptor_per_producer_occurrence():
     assert result is StepReservation.RESERVED
     assert transport.events[0] == (
         "reserve",
-        ((16, False), (16, False)),
+        ((16, False, entry), (16, False, entry)),
     )
     descriptors = transport.events[1][1]
     assert len(descriptors) == 2
@@ -337,7 +354,7 @@ def test_dynamic_producer_is_individually_marked_for_reclaim():
 
     runtime.emit_output(entry, "dynamic", output)
 
-    assert transport.events[0] == ("reserve", ((64, True),))
+    assert transport.events[0] == ("reserve", ((64, True, entry),))
 
 
 def test_d2h_window_operations_delegate_without_exposing_transport_state():
@@ -547,7 +564,7 @@ def test_two_open_payload_slices_are_refused():
     )
 
     assert runtime.emit_output(entry, "one-open", output) is StepReservation.RESERVED
-    assert transport.events[0] == ("reserve", ((16, False),))
+    assert transport.events[0] == ("reserve", ((16, False, entry),))
 
 
 def test_payload_slice_storage_must_match_producer_entry():
@@ -630,7 +647,7 @@ def test_bounded_payload_slice_may_not_exceed_the_reservation():
     # must still reach the ring.
     runtime, transport, output, entry = _emit(0, 16)
     assert runtime.emit_output(entry, "bounded", output) is StepReservation.RESERVED
-    assert transport.events[0] == ("reserve", ((16, False),))
+    assert transport.events[0] == ("reserve", ((16, False, entry),))
 
 
 def _cell_runtime(column, value):
@@ -750,7 +767,7 @@ def test_int64_array_cell_requires_a_tuple_of_in_range_ints():
     )
 
     assert runtime.emit_output(entry, "in-range", output) is StepReservation.RESERVED
-    assert transport.events[0] == ("reserve", ((16, False),))
+    assert transport.events[0] == ("reserve", ((16, False, entry),))
 
 
 def test_tensor_column_requires_tensor_storage_slice():
@@ -811,7 +828,7 @@ def test_device_gated_identity_output_is_reserved_with_reclaim():
     # it the drain thread never registers the pending task reclaim.  An
     # otherwise identical ungated output reserves (16, False) instead.
     assert result is StepReservation.RESERVED
-    assert transport.events[0] == ("reserve", ((16, True),))
+    assert transport.events[0] == ("reserve", ((16, True, entry),))
 
 
 def test_replay_metadata_count_must_match_plan_entries():

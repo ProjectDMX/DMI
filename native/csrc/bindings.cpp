@@ -119,6 +119,9 @@ struct CompiledRecordSchema {
       : schema(CopyRecordSchema(schema_py)) {}
 
   const dmx_host::RecordSchema schema;
+  // The RecordRuntime's live set of bound output ids (shared, not copied);
+  // unset when no native encoder submits through this schema.
+  py::object bound_output_ids;
 };
 
 // Internal column-role binding. Integrations supply the meanings and current
@@ -176,11 +179,97 @@ ring::EncodedRecordCell CopyLiteralCell(const py::handle& value,
   }, CopyLiteralRecordValue(value, type));
 }
 
+PyObject* InternedName(const char* name) {
+  PyObject* interned = PyUnicode_InternFromString(name);
+  if (interned == nullptr) throw py::error_already_set();
+  return interned;  // Kept for the process lifetime.
+}
+
+py::object EntryAttr(const py::handle& entry, PyObject* name) {
+  PyObject* value = PyObject_GetAttr(entry.ptr(), name);
+  if (value == nullptr) throw py::error_already_set();
+  return py::reinterpret_steal<py::object>(value);
+}
+
+int64_t AsInt64(PyObject* value) {
+  const long long out = PyLong_AsLongLong(value);
+  if (out == -1 && PyErr_Occurred()) throw py::error_already_set();
+  return out;
+}
+
+// What a native packet is checked against: the producer entry submitted with
+// it and the runtime's bound output ids, as RecordRuntime._encode checks a
+// Python descriptor. Read once per packet; each row then costs integer
+// comparisons only.
+struct ColumnarEntryBounds {
+  uint64_t upper_bytes = 0;
+  int32_t dtype = -1;
+  py::handle entry;  // Borrowed; read only to report a dtype mismatch.
+};
+
+ColumnarEntryBounds CheckColumnarEntry(const py::tuple& packet,
+                                       const CompiledRecordLayout& bound,
+                                       const CompiledRecordSchema& compiled,
+                                       const py::handle& entry, bool has_rows) {
+  static PyObject* const kOutputId = InternedName("output_id");
+  static PyObject* const kStorage = InternedName("storage");
+  static PyObject* const kDtype = InternedName("dtype");
+  static PyObject* const kUpper = InternedName("reservation_upper_bytes");
+  const py::object output_id = EntryAttr(entry, kOutputId);
+  if (compiled.bound_output_ids) {
+    const int contains = PySet_Contains(compiled.bound_output_ids.ptr(), output_id.ptr());
+    if (contains < 0) throw py::error_already_set();
+    if (contains == 0)
+      throw py::value_error("producer output_id " + py::str(output_id).cast<std::string>() +
+                            " is not bound to this runtime");
+  }
+  PyObject* const packet_id = PyTuple_GET_ITEM(packet.ptr(), 3);
+  if (packet_id == Py_None || AsInt64(packet_id) != AsInt64(output_id.ptr()))
+    throw py::value_error(
+        "RecordDescriptor.output_id does not match its producer: expected " +
+        py::repr(output_id).cast<std::string>() + ", got " +
+        py::repr(packet_id).cast<std::string>());
+  ColumnarEntryBounds out;
+  if (!has_rows) return out;
+  if (AsInt64(EntryAttr(entry, kStorage).ptr()) != static_cast<int64_t>(bound.materialization))
+    throw py::value_error("PayloadSlice storage does not match its producer plan entry");
+  const py::object upper = EntryAttr(entry, kUpper);
+  out.upper_bytes = PyLong_AsUnsignedLongLong(upper.ptr());
+  if (out.upper_bytes == static_cast<uint64_t>(-1) && PyErr_Occurred())
+    throw py::error_already_set();
+  out.dtype = static_cast<int32_t>(EntryAttr(entry, kDtype).cast<at::ScalarType>());
+  out.entry = entry;
+  return out;
+}
+
+void CheckColumnarSlice(const ring::PayloadSlice& slice,
+                        const ColumnarEntryBounds& entry,
+                        const py::sequence& row, bool& open_ended) {
+  if (slice.dtype != entry.dtype)
+    throw py::value_error("PayloadSlice dtype changed: expected " +
+                          py::str(entry.entry.attr("dtype")).cast<std::string>() +
+                          ", got " + py::str(row[3]).cast<std::string>());
+  if (!slice.length_bytes) {
+    if (open_ended)
+      throw py::value_error(
+          "at most one PayloadSlice may consume the remaining actual payload");
+    open_ended = true;
+  }
+  if (slice.offset_bytes > entry.upper_bytes ||
+      (slice.length_bytes &&
+       *slice.length_bytes > entry.upper_bytes - slice.offset_bytes))
+    throw py::value_error("PayloadSlice exceeds producer reservation bound");
+}
+
 // Packet: (bound layout, common values, rows, output id). Each row contains
 // (varying values, byte offset, byte length or None, dtype, logical shape).
 // No Python object is retained by the resulting owned native descriptor.
+// With a producer entry (RecordRuntime's reservation item), the packet is
+// also checked against it and against the runtime's bound output ids.
 ring::RecordDescriptor CopyColumnarRecord(const py::tuple& packet,
-                                         const dmx_host::RecordSchema& schema) {
+                                         const dmx_host::RecordSchema& schema,
+                                         const CompiledRecordSchema* compiled = nullptr,
+                                         const py::handle& entry = py::handle()) {
   const auto& bound = packet[0].cast<const CompiledRecordLayout&>();
   if (&schema != &bound.owner->schema) {
     const auto& target = dmx_host::FindRecordLayout(schema, bound.layout.name);
@@ -198,6 +287,10 @@ ring::RecordDescriptor CopyColumnarRecord(const py::tuple& packet,
   const auto rows = packet[2].cast<py::sequence>();
   if (py::len(common) != bound.common.size())
     throw py::value_error("columnar common width mismatch");
+  const bool checked = compiled != nullptr && entry.ptr() != nullptr;
+  ColumnarEntryBounds limits;
+  if (checked) limits = CheckColumnarEntry(packet, bound, *compiled, entry, py::len(rows) != 0);
+  bool open_ended = false;
   ring::EncodedRecordRow base;
   base.cells.resize(bound.layout.columns.size());
   // An empty descriptor remains an empty descriptor, not a dropped task.
@@ -227,6 +320,7 @@ ring::RecordDescriptor CopyColumnarRecord(const py::tuple& packet,
     if (!row[2].is_none()) slice.length_bytes = row[2].cast<uint64_t>();
     if (row[3].is_none()) throw py::value_error("PayloadSlice dtype is required");
     slice.dtype = static_cast<int32_t>(row[3].cast<at::ScalarType>());
+    if (checked) CheckColumnarSlice(slice, limits, row, open_ended);
     slice.materialization = bound.materialization;
     slice.logical_shape = row[4].cast<std::vector<int64_t>>();
     if (bound.materialization != ring::PayloadMaterialization::TENSOR &&
@@ -328,11 +422,13 @@ const char* RecordFailurePolicyName(ring::RecordFailurePolicy policy) {
 
 ring::RecordDescriptor CopyRecordDescriptor(
     const py::handle& descriptor_py,
-    const dmx_host::RecordSchema& schema) {
+    const dmx_host::RecordSchema& schema,
+    const CompiledRecordSchema* compiled = nullptr,
+    const py::handle& entry = py::handle()) {
   if (py::isinstance<py::tuple>(descriptor_py)) {
     auto packet = py::reinterpret_borrow<py::tuple>(descriptor_py);
     if (py::len(packet) == 4 && py::isinstance<CompiledRecordLayout>(packet[0]))
-      return CopyColumnarRecord(packet, schema);
+      return CopyColumnarRecord(packet, schema, compiled, entry);
   }
   ring::RecordDescriptor descriptor;
   descriptor.layout = py::cast<std::string>(descriptor_py.attr("layout"));
@@ -397,12 +493,39 @@ ring::RecordDescriptor CopyRecordDescriptor(
   return descriptor;
 }
 
+// Reservation items are (bytes, reclaim) or, from RecordRuntime,
+// (bytes, reclaim, producer entry); the entry checks a native packet.
+struct ReservationItems {
+  std::vector<std::pair<uint64_t, bool>> items;
+  std::vector<py::object> entries;  // Null when an item carries no entry.
+};
+
+ReservationItems ParseReservationItems(const py::sequence& items_py) {
+  ReservationItems out;
+  const size_t count = py::len(items_py);
+  out.items.reserve(count);
+  out.entries.reserve(count);
+  for (size_t i = 0; i < count; ++i) {
+    const py::object item_py = items_py[i];
+    const auto item = py::reinterpret_borrow<py::sequence>(item_py);
+    const size_t width = py::len(item);
+    if (width != 2 && width != 3)
+      throw py::value_error("reservation item must be (bytes, reclaim[, entry])");
+    out.items.emplace_back(item[0].cast<uint64_t>(), item[1].cast<bool>());
+    out.entries.push_back(width == 3 ? py::object(item[2]) : py::object());
+  }
+  return out;
+}
+
 std::vector<ring::RecordDescriptor> CopyRecordDescriptors(
     const py::handle& descriptors_py,
-    const dmx_host::RecordSchema& schema) {
+    const CompiledRecordSchema& compiled,
+    const std::vector<py::object>& entries) {
   std::vector<ring::RecordDescriptor> descriptors;
+  size_t i = 0;
   for (const py::handle descriptor_py : descriptors_py) {
-    descriptors.push_back(CopyRecordDescriptor(descriptor_py, schema));
+    descriptors.push_back(CopyRecordDescriptor(
+        descriptor_py, compiled.schema, &compiled, entries.at(i++)));
   }
   return descriptors;
 }
@@ -552,20 +675,23 @@ class RecordTemplates {
 
   // Descriptor template for one microbatch: parsed once, then each submit
   // patches only the batch and microbatch id cells.
-  int add_template(std::vector<std::pair<uint64_t, bool>> items,
+  int add_template(py::sequence items_py,
                    py::sequence descriptors, const CompiledRecordSchema& schema,
                    size_t batch_index, size_t microbatch_index) {
-    Template t{std::move(items), {}, {}};
+    auto items = ParseReservationItems(items_py);
+    if (items.items.size() != py::len(descriptors))
+      throw py::value_error("template reservation/descriptor count mismatch");
+    Template t{std::move(items.items), {}, {}};
+    size_t index = 0;
     for (const py::handle item : descriptors) {
       const auto packet = py::reinterpret_borrow<py::tuple>(item);
       const auto& bound = packet[0].cast<const CompiledRecordLayout&>();
       if (batch_index >= bound.common.size() || microbatch_index >= bound.common.size())
         throw py::value_error("template id index outside the common columns");
-      t.descriptors.push_back(CopyColumnarRecord(packet, schema.schema));
+      t.descriptors.push_back(
+          CopyColumnarRecord(packet, schema.schema, &schema, items.entries[index++]));
       t.columns.emplace_back(bound.common[batch_index], bound.common[microbatch_index]);
     }
-    if (t.items.size() != t.descriptors.size())
-      throw py::value_error("template reservation/descriptor count mismatch");
     templates_.push_back(std::move(t));
     return static_cast<int>(templates_.size()) - 1;
   }
@@ -636,6 +762,11 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
     return std::make_shared<CompiledRecordSchema>(schema);
   }, py::arg("schema"));
   py::class_<CompiledRecordLayout>(m, "_CompiledRecordLayout");
+  // RecordRuntime shares its bound output-id set so that native packets are
+  // checked against it at conversion, before any reservation.
+  m.def("_bind_record_output_ids", [](CompiledRecordSchema& schema, py::set output_ids) {
+    schema.bound_output_ids = std::move(output_ids);
+  }, py::arg("schema"), py::arg("output_ids"));
   m.def("_compile_record_layout", [](std::shared_ptr<CompiledRecordSchema> schema,
                                    const std::string& layout,
                                    const std::vector<size_t>& varying,
@@ -1526,16 +1657,16 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
              return out;
            })
       .def("reserve_and_submit_records",
-           [](ring_py::RingEnginePy& self,
-              const std::vector<std::pair<uint64_t, bool>>& items,
+           [](ring_py::RingEnginePy& self, py::sequence items_py,
               py::sequence descriptors, const CompiledRecordSchema& schema,
               bool submit_oversized) {
-             if (items.size() != py::len(descriptors))
+             const auto items = ParseReservationItems(items_py);
+             if (items.items.size() != py::len(descriptors))
                throw py::value_error("reservation/descriptor count mismatch");
-             auto encoded = CopyRecordDescriptors(descriptors, schema.schema);
+             auto encoded = CopyRecordDescriptors(descriptors, schema, items.entries);
              // Conversion must finish before reservation can change ring state.
              py::gil_scoped_release release;
-             const int result = self.reserve_record(items);
+             const int result = self.reserve_record(items.items);
              if (result != ring_py::RingEnginePy::STEP_OVERSIZED || submit_oversized)
                self.push_record_descriptors(std::move(encoded));
              return result;

@@ -6,10 +6,13 @@ permutation (e.g. an MoE routing map [tokens, experts]).
 * the op captures into a CUDA graph and replays against a changed mask;
 * every invalid argument is rejected;
 * its ranges drive the segmented-pack record producer end to end;
-* it runs on the mask's device when another device is current.
+* it runs on the mask's device when another device is current;
+* concurrent calls of two widths that need extra shared memory both launch.
 """
 
 from __future__ import annotations
+
+import threading
 
 import pytest
 import torch
@@ -248,3 +251,39 @@ def test_runs_on_the_mask_device_when_another_device_is_current(op):
     mask = torch.rand(128, 16, generator=generator) < 0.4
     with torch.cuda.device(0):
         _check(op, mask.to("cuda:1"), [0, 3], 4)
+
+
+def test_concurrent_calls_of_two_widths_both_launch(op):
+    # 8 shards of 1024 and of 512 columns need different amounts of dynamic
+    # shared memory above the default limit.  That limit is one per-kernel,
+    # per-device attribute shared by all threads and streams: a narrower
+    # call must never lower it under a wider call's launch.
+    # Many calls per thread: the race needs a set and launch to interleave.
+    shards, iterations = list(range(8)), 20000
+    barrier = threading.Barrier(2)
+    errors = []
+
+    def calls(cols):
+        try:
+            host = torch.rand(8, cols, generator=torch.Generator().manual_seed(cols)) < 0.5
+            mask = host.cuda()
+            outputs = _outputs(cols, len(shards))
+            stream = torch.cuda.Stream()
+            torch.cuda.synchronize()
+            barrier.wait()
+            with torch.cuda.stream(stream):
+                for _ in range(iterations):
+                    op(mask, shards, len(shards), *outputs)
+            stream.synchronize()
+            for got, want in zip(outputs, _reference(host, shards, len(shards))):
+                assert torch.equal(got.cpu(), want)
+        except BaseException as error:  # noqa: BLE001 -- reported below
+            barrier.abort()
+            errors.append(error)
+
+    threads = [threading.Thread(target=calls, args=(cols,)) for cols in (1024, 512)]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join()
+    assert not errors, errors

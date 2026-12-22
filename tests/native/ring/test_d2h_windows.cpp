@@ -76,6 +76,10 @@ void test_packed_layout() {
     EXPECT(Layout::counter(packed) == counter);
     EXPECT(Layout::version(0) == Layout::kNoPatternVersion);
     EXPECT(Layout::counter(0) == 0);
+    EXPECT(Layout::kCounterExhausted == Layout::kCounterMask);
+    const auto exhausted = Layout::pack(version, Layout::kCounterExhausted);
+    EXPECT(Layout::version(exhausted) == version);
+    EXPECT(Layout::counter(exhausted) == Layout::kCounterExhausted);
 }
 
 void test_pattern_matcher() {
@@ -301,6 +305,18 @@ void test_runtime_modes() {
     EXPECT(!mode.record_capacity_forced_flush(false));
     mode.record_pattern_version_activation();
     EXPECT(mode.mode() == ring::D2HWindowMode::ENABLED_FALLBACK);
+    EXPECT(!mode.record_pattern_exhausted());
+    EXPECT(mode.mode() == ring::D2HWindowMode::ENABLED_FALLBACK);
+
+    ring::D2HWindowModeController exhaustible(2);
+    EXPECT(!exhaustible.record_pattern_exhausted());
+    EXPECT(exhaustible.mode() == ring::D2HWindowMode::ENABLED_NO_PATTERN);
+    exhaustible.record_pattern_version_activation();
+    EXPECT(exhaustible.record_pattern_exhausted());
+    EXPECT(exhaustible.mode() == ring::D2HWindowMode::ENABLED_NO_PATTERN);
+    EXPECT(!exhaustible.record_pattern_exhausted());
+    exhaustible.record_pattern_version_activation();
+    EXPECT(exhaustible.mode() == ring::D2HWindowMode::ENABLED_ACTIVE);
 
     ring::D2HWindowModeController resettable(3);
     resettable.record_pattern_version_activation();
@@ -1017,6 +1033,34 @@ void test_skipped_identical_pending_pattern_still_gets_policies() {
 
 }  // namespace
 
+void test_exhausted_counter_leaves_window_mode_until_a_new_version() {
+    using Layout = ring::D2HWindowPackedProgressLayout;
+    FakeProgress progress;
+    ring::D2HWindowModeController mode(3);
+    auto log = std::make_shared<PolicyLog>();
+    auto factory = [log]() -> std::unique_ptr<ring::D2HWindowGrantPolicy> {
+        return std::make_unique<TrackingPolicy>(log);
+    };
+    ring::RecurringD2HGrantController controller(progress, mode, factory, nullptr);
+
+    controller.install_pending(1, 4, {{0, 4}});
+    progress.snapshot = {1, Layout::kCounterExhausted - 1};
+    EXPECT(controller.poll(available(64, 32)).has_value());
+    EXPECT(mode.mode() == ring::D2HWindowMode::ENABLED_ACTIVE);
+
+    progress.snapshot = {1, Layout::kCounterExhausted};
+    EXPECT(!controller.poll(available(64, 32)).has_value());
+    EXPECT(mode.mode() == ring::D2HWindowMode::ENABLED_NO_PATTERN);
+    EXPECT(!controller.poll(available(64, 32)).has_value());
+    EXPECT(mode.mode() == ring::D2HWindowMode::ENABLED_NO_PATTERN);
+
+    controller.install_pending(2, 4, {{0, 4}});
+    progress.snapshot = {2, 0};
+    const auto admission = controller.poll(available(64, 32));
+    EXPECT(admission.has_value() && admission->version == 2);
+    EXPECT(mode.mode() == ring::D2HWindowMode::ENABLED_ACTIVE);
+}
+
 int main() {
     test_suspend_discards_only_incomplete_timing();
     test_packed_layout();
@@ -1041,6 +1085,7 @@ int main() {
     test_identical_redefinition_keeps_learned_policies();
     test_different_pattern_starts_fresh_policies();
     test_skipped_identical_pending_pattern_still_gets_policies();
+    test_exhausted_counter_leaves_window_mode_until_a_new_version();
     std::printf("Results: %d passed, %d failed\n", passed, failed);
     return failed == 0 ? EXIT_SUCCESS : EXIT_FAILURE;
 }

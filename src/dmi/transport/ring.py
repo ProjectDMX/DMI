@@ -674,6 +674,13 @@ class RingTransport:
             self._compiled_record_schema, layout, varying, payload,
         )
 
+    def _bind_record_output_ids(self, output_ids: set[int]) -> None:
+        """Check native record packets against this live set of bound ids."""
+
+        from .native import _load_extension
+
+        _load_extension()._bind_record_output_ids(self._compiled_record_schema, output_ids)
+
     def define_d2h_window_pattern(
         self,
         *,
