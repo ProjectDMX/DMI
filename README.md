@@ -221,6 +221,16 @@ HuggingFace, vLLM, or Megatron-LM.
       primaryClass={cs.LG},
       url={https://arxiv.org/abs/2605.11093}, 
 }
+
+@misc{xiong2026mintonlinemonitoringmodel,
+      title={MINT: Online Monitoring of Model Internals During Distributed LLM Training}, 
+      author={Sixian Xiong and Nengneng Yu and Yibo Zhao and Wei Wang and Zaoxing Liu},
+      year={2026},
+      eprint={2612.29748},
+      archivePrefix={arXiv},
+      primaryClass={cs.LG},
+      url={https://arxiv.org/abs/2612.29748}, 
+}
 ```
 
 ## License
